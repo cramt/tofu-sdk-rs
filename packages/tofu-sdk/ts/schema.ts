@@ -461,13 +461,20 @@ export function schemaJson(
       continue;
     }
     const isComputed = meta.computed === true || aComputed.has(name);
+    // `required`/`optional`/`computed` are three independent flags in the IR.
+    // The optional *wrapper* (`.optional()`/`.default()`) means "the user may set
+    // this"; `computed` means "the provider may fill it". Combining them —
+    // `z.string().optional().meta({ computed: true })` → **optional + computed**,
+    // the single most common attribute shape in real providers (a value the user
+    // can set, else the server defaults it and Terraform tracks it). A field is
+    // `required` only when it is neither optional-wrapped nor computed.
     const isRequired = !optional && !isComputed;
     const type = isSet ? asSet(ctyFromZod(ft)) : ctyFromZod(ft);
     attributes.push({
       name,
       type,
       required: isRequired,
-      optional: !isRequired && !isComputed,
+      optional: optional && !isRequired,
       computed: isComputed,
       forceNew: meta.forceNew === true || aForceNew.has(name),
       sensitive: meta.sensitive === true || aSensitive.has(name),

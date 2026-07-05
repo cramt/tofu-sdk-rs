@@ -22,6 +22,7 @@ import {
 const attrs = (schema, dispositions) => JSON.parse(schemaJson(schema, dispositions)).attributes;
 const blocks = (schema, dispositions) => JSON.parse(schemaJson(schema, dispositions)).blocks;
 const byName = (list, name) => list.find((a) => a.name === name);
+const pick = (a) => ({ required: a.required, optional: a.optional, computed: a.computed });
 
 test("scalars derive to their cty types", () => {
   assert.equal(ctyFromZod(z.string()), "string");
@@ -88,6 +89,33 @@ test("the `identity` disposition reads from .meta() and the legacy array", () =>
 test(".meta() survives wrappers like .optional()", () => {
   const schema = z.object({ note: z.string().meta({ computed: true }).optional() });
   assert.equal(byName(attrs(schema), "note").computed, true);
+});
+
+test("required/optional/computed are the three independent attribute flags", () => {
+  const schema = z.object({
+    // Bare field → required (user must set; provider never fills).
+    name: z.string(),
+    // Optional wrapper, no computed → optional (user may set; not filled).
+    label: z.string().optional(),
+    // Computed only → read-only "known after apply" (user may NOT set).
+    arn: z.string().meta({ computed: true }),
+    // Optional + computed → the ubiquitous "user may set, else server defaults
+    // and Terraform tracks it" shape. The optional wrapper must survive `computed`.
+    ttl: z.number().optional().meta({ computed: true }),
+    // Order of wrapper vs .meta() must not matter.
+    region: z.string().meta({ computed: true }).optional(),
+  });
+  const a = attrs(schema);
+
+  assert.deepEqual(pick(byName(a, "name")), { required: true, optional: false, computed: false });
+  assert.deepEqual(pick(byName(a, "label")), { required: false, optional: true, computed: false });
+  assert.deepEqual(pick(byName(a, "arn")), { required: false, optional: false, computed: true });
+  assert.deepEqual(
+    pick(byName(a, "ttl")),
+    { required: false, optional: true, computed: true },
+    "optional + computed must be expressible (the wrapper survives computed)",
+  );
+  assert.deepEqual(pick(byName(a, "region")), { required: false, optional: true, computed: true });
 });
 
 test("meta and the legacy arrays merge (both honored)", () => {

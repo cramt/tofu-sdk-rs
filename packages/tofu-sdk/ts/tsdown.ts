@@ -176,8 +176,16 @@ export function defineProviderBundle(
     // We name and chmod the executable ourselves; don't let tsdown touch the
     // project's package.json `bin` field.
     bin: false,
-    // Name the output exactly as Terraform expects to `exec` it.
-    outputOptions: { entryFileNames: `terraform-provider-${name}` },
+    // Name the output exactly as Terraform expects to `exec` it, and force
+    // dynamic `import()`s into the single entry chunk. Terraform `exec`s exactly
+    // one file, so a code-split sidecar (which rolldown emits by default when a
+    // bundled dep uses `import()` — e.g. a cloud SDK's lazy file-upload path)
+    // would crash the provider the moment that path runs. `inlineDynamicImports`
+    // keeps the "one self-contained executable" promise literally true.
+    outputOptions: {
+      entryFileNames: `terraform-provider-${name}`,
+      inlineDynamicImports: true,
+    },
     plugins: [providerBundlePlugin()],
   };
   return {
