@@ -59,6 +59,18 @@ export interface TfMeta {
   /** Render as a nested HCL block (`name { … }`) instead of an attribute. */
   block?: boolean;
   /**
+   * Force (`true`) or forbid (`false`) **nested-attribute** treatment of a
+   * structured field (`z.object` / `z.array(z.object)` / `z.record(z.object)`) —
+   * assignment syntax `foo = { … }` / `foo = [{ … }]` whose inner fields carry
+   * their own dispositions (`computed`/`sensitive`/…). Normally you don't set
+   * this: a structured field is promoted to a nested attribute **automatically**
+   * whenever an inner field needs a disposition a flat cty object can't express
+   * (`computed`/`sensitive`/`writeOnly`), and stays a flat cty `object` otherwise.
+   * `nested: true` forces it; `nested: false` keeps the flat object (dropping
+   * inner dispositions). Distinct from `block` (which uses HCL block syntax).
+   */
+  nested?: boolean;
+  /**
    * Treat an **array** field as an unordered cty `set` (no spurious diff on
    * reorder). Redundant on a `z.set(scalar)` field, which is already a set.
    */
@@ -127,6 +139,19 @@ export interface AttributeJson {
   writeOnly: boolean;
   deprecated: boolean;
   identity: boolean;
+  /**
+   * Present when this is a **nested attribute** (structured data whose inner
+   * fields carry their own dispositions). `type` still holds the equivalent cty
+   * type; `nestedType` declares the inner schema so inner `computed`/`sensitive`
+   * survive. Absent for an ordinary attribute.
+   */
+  nestedType?: NestedTypeJson;
+}
+
+/** A nested-attribute descriptor: inner attributes repeated per a nesting mode. */
+export interface NestedTypeJson {
+  nesting: "single" | "list" | "set" | "map";
+  attributes: AttributeJson[];
 }
 
 /** One nested-block descriptor in the schema JSON. */
@@ -384,25 +409,90 @@ export function functionSignatureJson(
 
 // --- schema JSON -------------------------------------------------------------
 
-/** Derive plain cty attributes from an object Zod type (a block's contents). */
+/**
+ * If `core` is a structured type carrying inner objects — `object` (single),
+ * `array(object)` (list/set), or `record(object)` (map) — return the inner
+ * object Zod type and the nesting mode; otherwise `undefined`. `markedSet` picks
+ * `set` over `list` for an array.
+ */
+function objectCore(
+  core: z.ZodType,
+  markedSet: boolean,
+): { obj: z.ZodType; nesting: NestedTypeJson["nesting"] } | undefined {
+  const d = zdef(core);
+  if (d.type === "object") return { obj: core, nesting: "single" };
+  if (d.type === "array" && zdef(peel(d.element!).core).type === "object") {
+    return { obj: peel(d.element!).core, nesting: markedSet ? "set" : "list" };
+  }
+  if (d.type === "record" && zdef(peel(d.valueType!).core).type === "object") {
+    return { obj: peel(d.valueType!).core, nesting: "map" };
+  }
+  return undefined;
+}
+
+/**
+ * Whether an object type (recursively) contains a field that needs
+ * nested-attribute treatment: a disposition a flat cty object can't carry
+ * (`computed`/`sensitive`/`writeOnly`), or an explicit `.meta({ nested: true })`.
+ * `.meta({ nested: false })` opts a subtree out.
+ */
+function needsNestedType(obj: z.ZodType): boolean {
+  const shape = zdef(peel(obj).core).shape ?? {};
+  return Object.values(shape).some((ft) => {
+    const { core, meta } = peel(ft);
+    if (meta.computed === true || meta.sensitive === true || meta.writeOnly === true) return true;
+    if (meta.nested === false) return false;
+    const oc = objectCore(core, meta.set === true);
+    if (!oc) return false;
+    return meta.nested === true || needsNestedType(oc.obj);
+  });
+}
+
+/**
+ * Decide whether a field should be emitted as a **nested attribute** and, if so,
+ * build its descriptor. Auto-promotes a structured field the moment an inner
+ * field needs a disposition a flat cty object can't express; `.meta({ nested })`
+ * forces (`true`) or forbids (`false`) it explicitly.
+ */
+function nestedTypeFor(ft: z.ZodType, markedSet: boolean): NestedTypeJson | undefined {
+  const { core, meta } = peel(ft);
+  if (meta.nested === false) return undefined;
+  const oc = objectCore(core, markedSet);
+  if (!oc) return undefined;
+  if (meta.nested !== true && !needsNestedType(oc.obj)) return undefined;
+  return { nesting: oc.nesting, attributes: attributesFromObject(oc.obj) };
+}
+
+/** Build one attribute descriptor from a field's Zod type (meta-only
+ * dispositions; recurses into nested-attribute types). Shared by block contents
+ * and nested-attribute contents. */
+function attributeJson(name: string, ft: z.ZodType): AttributeJson {
+  const { optional, meta } = peel(ft);
+  const computed = meta.computed === true;
+  const isSet = meta.set === true;
+  const nestedType = nestedTypeFor(ft, isSet);
+  // Same three-flag rule as the top level: optional + computed must coexist (an
+  // inner field the user may set, else the server fills it).
+  const required = !optional && !computed;
+  return {
+    name,
+    type: isSet ? asSet(ctyFromZod(ft)) : ctyFromZod(ft),
+    required,
+    optional: optional && !required,
+    computed,
+    forceNew: meta.forceNew === true,
+    sensitive: meta.sensitive === true,
+    writeOnly: meta.writeOnly === true,
+    deprecated: meta.deprecated === true,
+    identity: meta.identity === true,
+    ...(nestedType ? { nestedType } : {}),
+  };
+}
+
+/** Derive attributes from an object Zod type (a block's or nested type's contents). */
 function attributesFromObject(obj: z.ZodType): AttributeJson[] {
   const shape = zdef(peel(obj).core).shape ?? {};
-  return Object.entries(shape).map(([name, ft]) => {
-    const { optional, meta } = peel(ft);
-    const computed = meta.computed === true;
-    return {
-      name,
-      type: meta.set ? asSet(ctyFromZod(ft)) : ctyFromZod(ft),
-      required: !optional && !computed,
-      optional: optional && !computed,
-      computed,
-      forceNew: meta.forceNew === true,
-      sensitive: meta.sensitive === true,
-      writeOnly: meta.writeOnly === true,
-      deprecated: meta.deprecated === true,
-      identity: meta.identity === true,
-    };
-  });
+  return Object.entries(shape).map(([name, ft]) => attributeJson(name, ft));
 }
 
 /**
@@ -470,6 +560,7 @@ export function schemaJson(
     // `required` only when it is neither optional-wrapped nor computed.
     const isRequired = !optional && !isComputed;
     const type = isSet ? asSet(ctyFromZod(ft)) : ctyFromZod(ft);
+    const nestedType = nestedTypeFor(ft, isSet);
     attributes.push({
       name,
       type,
@@ -481,6 +572,7 @@ export function schemaJson(
       writeOnly: meta.writeOnly === true || aWriteOnly.has(name),
       deprecated: meta.deprecated === true || aDeprecated.has(name),
       identity: meta.identity === true || aIdentity.has(name),
+      ...(nestedType ? { nestedType } : {}),
     });
   }
   return JSON.stringify({ attributes, blocks });

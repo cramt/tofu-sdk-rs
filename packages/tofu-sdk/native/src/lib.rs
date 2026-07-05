@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime};
 use terraform_codec::{decode_json, encode_json};
 use terraform_ir::{
     AttributeSchema, Block, FunctionSignature, IdentityAttribute, IdentitySchema, NestedBlock,
-    NestingMode, Parameter,
+    NestedType, NestingMode, Parameter,
 };
 use terraform_runtime::{
     async_trait, current_ctx, serve as serve_provider, Diag, Diagnostics, DynAction, DynConfigure,
@@ -84,38 +84,7 @@ fn block_from_schema_value(parsed: &facet_value::Value) -> std::result::Result<B
 
     let mut attributes = Vec::with_capacity(attrs.len());
     for attr in attrs.iter() {
-        let ao = attr.as_object().ok_or("each attribute must be an object")?;
-        let name = ao
-            .get("name")
-            .and_then(|v| v.as_string())
-            .ok_or("attribute is missing a string `name`")?
-            .as_str()
-            .to_string();
-        let type_val = ao
-            .get("type")
-            .ok_or_else(|| format!("attribute `{name}` is missing a `type`"))?;
-        // The `type` field is a cty type constraint (itself JSON); re-serialize
-        // it and reuse the canonical cty decoder.
-        let type_bytes = facet_json::to_string(type_val).map_err(|e| e.to_string())?;
-        let ty = Type::from_cty_json_bytes(type_bytes.as_bytes())?;
-        let flag = |key: &str| ao.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
-        attributes.push(AttributeSchema {
-            name,
-            ty,
-            description: ao
-                .get("description")
-                .and_then(|v| v.as_string())
-                .map(|s| s.as_str().to_string()),
-            required: flag("required"),
-            optional: flag("optional"),
-            computed: flag("computed"),
-            sensitive: flag("sensitive"),
-            write_only: flag("writeOnly"),
-            force_new: flag("forceNew"),
-            deprecated: flag("deprecated").then(String::new),
-            // The TS layer applies its own defaults; the Rust seam takes none.
-            default: None,
-        });
+        attributes.push(attribute_from_value(attr)?);
     }
 
     // Nested blocks are optional; absent `blocks` means a leaf block.
@@ -181,6 +150,92 @@ fn identity_from_schema_json(json: &str) -> std::result::Result<Option<IdentityS
         version: 0,
         attributes,
     }))
+}
+
+/// Parse one attribute descriptor:
+/// `{ "name", "type": <cty-json>, "required"?, "optional"?, "computed"?,
+///    "forceNew"?, "sensitive"?, "writeOnly"?, "deprecated"?, "description"?,
+///    "nestedType"?: { "nesting", "attributes": [ … ] } }`.
+///
+/// A `nestedType` makes this a Terraform **nested attribute** — its inner
+/// attributes each carry their own dispositions (and may themselves nest). The
+/// `type` field still holds the equivalent `cty` type so the codec en/decodes
+/// the value; `nestedType` drives schema emission and plan-time unknown marking.
+fn attribute_from_value(attr: &facet_value::Value) -> std::result::Result<AttributeSchema, String> {
+    let ao = attr.as_object().ok_or("each attribute must be an object")?;
+    let name = ao
+        .get("name")
+        .and_then(|v| v.as_string())
+        .ok_or("attribute is missing a string `name`")?
+        .as_str()
+        .to_string();
+    let type_val = ao
+        .get("type")
+        .ok_or_else(|| format!("attribute `{name}` is missing a `type`"))?;
+    let ty = cty_type_from(type_val)?;
+    let flag = |key: &str| ao.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let nested_type = match ao.get("nestedType") {
+        Some(nt) => Some(nested_type_from_value(nt, &name)?),
+        None => None,
+    };
+    Ok(AttributeSchema {
+        name,
+        ty,
+        description: ao
+            .get("description")
+            .and_then(|v| v.as_string())
+            .map(|s| s.as_str().to_string()),
+        required: flag("required"),
+        optional: flag("optional"),
+        computed: flag("computed"),
+        sensitive: flag("sensitive"),
+        write_only: flag("writeOnly"),
+        force_new: flag("forceNew"),
+        deprecated: flag("deprecated").then(String::new),
+        // The TS layer applies its own defaults; the Rust seam takes none.
+        default: None,
+        nested_type,
+    })
+}
+
+/// Parse a nested-attribute type: `{ "nesting", "attributes": [ … ] }`. The
+/// nesting mode defaults to `single`; inner attributes recurse through
+/// [`attribute_from_value`].
+fn nested_type_from_value(
+    value: &facet_value::Value,
+    attr_name: &str,
+) -> std::result::Result<NestedType, String> {
+    let no = value
+        .as_object()
+        .ok_or_else(|| format!("attribute `{attr_name}` nestedType must be an object"))?;
+    let nesting = match no
+        .get("nesting")
+        .and_then(|v| v.as_string())
+        .map(|s| s.as_str())
+    {
+        Some("list") => NestingMode::List,
+        Some("set") => NestingMode::Set,
+        Some("map") => NestingMode::Map,
+        // A single nested object is the default.
+        Some("single") | None => NestingMode::Single,
+        Some(other) => {
+            return Err(format!(
+                "attribute `{attr_name}` nestedType has unknown nesting `{other}`"
+            ))
+        }
+    };
+    let attrs = no
+        .get("attributes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("attribute `{attr_name}` nestedType needs an `attributes` array"))?;
+    let mut attributes = Vec::with_capacity(attrs.len());
+    for a in attrs.iter() {
+        attributes.push(attribute_from_value(a)?);
+    }
+    Ok(NestedType {
+        nesting,
+        attributes,
+    })
 }
 
 /// Parse one nested-block descriptor:

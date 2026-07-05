@@ -125,6 +125,84 @@ test("meta and the legacy arrays merge (both honored)", () => {
   assert.equal(byName(a, "b").forceNew, true);
 });
 
+test("a plain object with no inner dispositions stays a flat cty object (no nestedType)", () => {
+  const schema = z.object({
+    endpoint: z.object({ host: z.string(), port: z.number().optional() }),
+  });
+  const a = byName(attrs(schema), "endpoint");
+  assert.equal(a.nestedType, undefined, "a flat object needs no nested type");
+  assert.deepEqual(a.type, ["object", { host: "string", port: "number" }, ["port"]]);
+});
+
+test("an object with an inner computed field auto-promotes to a nested attribute", () => {
+  const Origin = z.object({
+    url: z.string(),
+    weight: z.number().optional().meta({ computed: true }), // optional + computed inner
+    health: z.string().meta({ computed: true }), // computed inner → forces nested
+  });
+  const schema = z.object({
+    // list-nested: `origins = [{ url = ..., weight = ... }]`
+    origins: z.array(Origin),
+    // single-nested: `fallback = { url = ... }`
+    fallback: Origin.optional(),
+  });
+  const origins = byName(attrs(schema), "origins");
+  assert.equal(origins.nestedType.nesting, "list");
+  const inner = origins.nestedType.attributes;
+  assert.deepEqual(pick(byName(inner, "url")), { required: true, optional: false, computed: false });
+  assert.deepEqual(pick(byName(inner, "weight")), {
+    required: false,
+    optional: true,
+    computed: true,
+  });
+  assert.deepEqual(pick(byName(inner, "health")), {
+    required: false,
+    optional: false,
+    computed: true,
+  });
+  assert.equal(byName(attrs(schema), "fallback").nestedType.nesting, "single");
+});
+
+test("nesting mode follows the container: array→list, z.set/set-marked→set, record→map", () => {
+  const Inner = z.object({ v: z.string().meta({ computed: true }) });
+  const schema = z.object({
+    listed: z.array(Inner),
+    setted: z.array(Inner).meta({ set: true }),
+    mapped: z.record(z.string(), Inner),
+    single: Inner,
+  });
+  const a = attrs(schema);
+  assert.equal(byName(a, "listed").nestedType.nesting, "list");
+  assert.equal(byName(a, "setted").nestedType.nesting, "set");
+  assert.equal(byName(a, "mapped").nestedType.nesting, "map");
+  assert.equal(byName(a, "single").nestedType.nesting, "single");
+});
+
+test("nested attributes recurse (a computed field two levels down promotes both)", () => {
+  const Deep = z.object({ token: z.string().meta({ computed: true }) });
+  const Mid = z.object({ name: z.string(), deep: Deep });
+  const schema = z.object({ mid: Mid });
+  const mid = byName(attrs(schema), "mid");
+  assert.equal(mid.nestedType.nesting, "single");
+  const deep = byName(mid.nestedType.attributes, "deep");
+  assert.equal(deep.nestedType.nesting, "single", "the grandchild object promotes too");
+  assert.equal(byName(deep.nestedType.attributes, "token").computed, true);
+});
+
+test(".meta({ nested: false }) keeps a flat object even with an inner computed field", () => {
+  const schema = z.object({
+    cfg: z.object({ id: z.string().meta({ computed: true }) }).meta({ nested: false }),
+  });
+  assert.equal(byName(attrs(schema), "cfg").nestedType, undefined, "explicit opt-out");
+});
+
+test(".meta({ nested: true }) forces a nested attribute even with no inner dispositions", () => {
+  const schema = z.object({
+    cfg: z.object({ host: z.string() }).meta({ nested: true }),
+  });
+  assert.equal(byName(attrs(schema), "cfg").nestedType.nesting, "single");
+});
+
 test("blocks via .meta({ block }); set blocks via .meta({ block, set })", () => {
   const Rule = z.object({ port: z.number() });
   const schema = z.object({

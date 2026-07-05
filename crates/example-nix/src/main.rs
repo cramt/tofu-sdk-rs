@@ -121,6 +121,7 @@ fn nix_build_block() -> Block {
         force_new: false,
         deprecated: None,
         default: None,
+        nested_type: None,
     };
     Block {
         attributes: vec![

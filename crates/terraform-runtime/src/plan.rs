@@ -15,7 +15,9 @@
 //!   being replaced (it is effectively a fresh object) — recursing into nested
 //!   blocks so a computed attribute inside a block is handled too.
 
-use terraform_ir::{Block, NestingMode};
+use std::collections::BTreeMap;
+
+use terraform_ir::{AttributeSchema, Block, NestedType, NestingMode};
 use terraform_tfplugin6::tfplugin6::{
     attribute_path::{step::Selector, Step},
     AttributePath,
@@ -91,7 +93,37 @@ fn mark_computed_unknown(proposed: Value, block: &Block, replacing: bool) -> Val
     let Value::Object(mut fields) = proposed else {
         return proposed;
     };
-    for attr in &block.attributes {
+    mark_attributes(&mut fields, &block.attributes, replacing);
+    for nested in &block.nested_blocks {
+        if let Some(value) = fields.remove(&nested.name) {
+            fields.insert(
+                nested.name.clone(),
+                mark_block_computed_unknown(value, &nested.block, nested.nesting, replacing),
+            );
+        }
+    }
+    Value::Object(fields)
+}
+
+/// Walk a set of attributes over an object's fields, applying defaults, marking
+/// computed attributes unknown, and recursing into any nested-attribute
+/// (`nested_type`) values. Shared by the top-level block and every nested type.
+fn mark_attributes(
+    fields: &mut BTreeMap<String, Value>,
+    attributes: &[AttributeSchema],
+    replacing: bool,
+) {
+    for attr in attributes {
+        // Recurse into a nested attribute first: its own value may hold inner
+        // computed fields to mark, independent of the container's disposition.
+        if let Some(nested) = &attr.nested_type {
+            if let Some(value) = fields.remove(&attr.name) {
+                fields.insert(
+                    attr.name.clone(),
+                    mark_nested_type_computed_unknown(value, nested, replacing),
+                );
+            }
+        }
         if attr.required {
             continue;
         }
@@ -108,15 +140,36 @@ fn mark_computed_unknown(proposed: Value, block: &Block, replacing: bool) -> Val
             fields.insert(attr.name.clone(), Value::Unknown);
         }
     }
-    for nested in &block.nested_blocks {
-        if let Some(value) = fields.remove(&nested.name) {
-            fields.insert(
-                nested.name.clone(),
-                mark_block_computed_unknown(value, &nested.block, nested.nesting, replacing),
-            );
+}
+
+/// Recurse [`mark_attributes`] into a nested-attribute value, walking each object
+/// per its nesting mode (a single object, or the objects of a list/set/map).
+/// Non-object shapes (null/unknown) pass through untouched.
+fn mark_nested_type_computed_unknown(value: Value, nested: &NestedType, replacing: bool) -> Value {
+    let element = |v: Value| match v {
+        Value::Object(mut fields) => {
+            mark_attributes(&mut fields, &nested.attributes, replacing);
+            Value::Object(fields)
         }
+        other => other,
+    };
+    match nested.nesting {
+        NestingMode::Single => element(value),
+        NestingMode::List => match value {
+            Value::List(items) => Value::List(items.into_iter().map(element).collect()),
+            other => other,
+        },
+        NestingMode::Set => match value {
+            Value::Set(items) => Value::Set(items.into_iter().map(element).collect()),
+            other => other,
+        },
+        NestingMode::Map => match value {
+            Value::Map(entries) => {
+                Value::Map(entries.into_iter().map(|(k, v)| (k, element(v))).collect())
+            }
+            other => other,
+        },
     }
-    Value::Object(fields)
 }
 
 /// Recurse [`mark_computed_unknown`] into a nested block's value, walking each
@@ -237,7 +290,7 @@ fn to_attribute_path(path: &Path) -> AttributePath {
 mod tests {
     use std::collections::BTreeMap;
 
-    use terraform_ir::{AttributeSchema, Block, NestedBlock, NestingMode};
+    use terraform_ir::{AttributeSchema, Block, NestedBlock, NestedType, NestingMode};
     use terraform_value::{Type, Value};
 
     use super::*;
@@ -428,6 +481,61 @@ mod tests {
             "computed `id` inside the block should be planned unknown"
         );
         assert_eq!(fields(&items[0])["key"], Value::String("k".into()));
+    }
+
+    /// A `service` block-free resource whose `endpoints` is a **nested attribute**
+    /// (list-nested) with a required `url` and a computed `health` inside it.
+    fn block_with_nested_attribute() -> Block {
+        Block {
+            attributes: vec![
+                AttributeSchema {
+                    required: true,
+                    ..AttributeSchema::new("name", Type::String)
+                },
+                AttributeSchema {
+                    required: true,
+                    nested_type: Some(NestedType {
+                        nesting: NestingMode::List,
+                        attributes: vec![
+                            AttributeSchema {
+                                required: true,
+                                ..AttributeSchema::new("url", Type::String)
+                            },
+                            AttributeSchema {
+                                computed: true,
+                                ..AttributeSchema::new("health", Type::String)
+                            },
+                        ],
+                    }),
+                    // The cty `ty` is irrelevant to computed-unknown marking (which
+                    // reads only `nested_type`); a list placeholder keeps the test lean.
+                    ..AttributeSchema::new("endpoints", Type::list(Type::String))
+                },
+            ],
+            nested_blocks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn computed_attr_inside_nested_attribute_marked_unknown_on_create() {
+        let endpoints = Value::List(vec![obj(&[
+            ("url", Value::String("https://a".into())),
+            ("health", Value::Null),
+        ])]);
+        let proposed = obj(&[
+            ("name", Value::String("web".into())),
+            ("endpoints", endpoints),
+        ]);
+
+        let p = plan(&Value::Null, proposed, &block_with_nested_attribute());
+        let Value::List(items) = &fields(&p.planned)["endpoints"] else {
+            panic!("endpoints should be a list");
+        };
+        assert!(
+            fields(&items[0])["health"].is_unknown(),
+            "computed `health` inside the nested attribute should be planned unknown"
+        );
+        assert_eq!(fields(&items[0])["url"], Value::String("https://a".into()));
     }
 
     #[test]

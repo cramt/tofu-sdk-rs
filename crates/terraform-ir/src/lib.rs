@@ -280,6 +280,15 @@ pub struct AttributeSchema {
     /// Terraform has no schema-level default; the provider applies it in the
     /// planner.
     pub default: Option<Value>,
+    /// A structured object/collection whose *inner* attributes each carry their
+    /// own dispositions (`computed`/`optional`/`sensitive`/…) — a Terraform
+    /// **nested attribute** (`foo = { … }` / `foo = [{ … }]`), distinct from a
+    /// flat `cty` object whose inner fields are one uniform type. When set, `ty`
+    /// still holds the equivalent `cty` type (so the codec en/decodes the value
+    /// unchanged); `nested_type` drives the schema emission (so inner `computed`
+    /// is declared) and plan-time computed-unknown marking. `None` for an
+    /// ordinary attribute.
+    pub nested_type: Option<NestedType>,
 }
 
 impl AttributeSchema {
@@ -297,8 +306,24 @@ impl AttributeSchema {
             force_new: false,
             deprecated: None,
             default: None,
+            nested_type: None,
         }
     }
+}
+
+/// A structured **nested attribute** type: a set of inner attributes (each with
+/// its own dispositions) repeated per a [`NestingMode`]. The attribute analog of
+/// a [`NestedBlock`] — assignment syntax (`foo = { … }`) rather than block syntax
+/// (`foo { … }`) — and the only way to carry a *computed* (or per-field
+/// sensitive) attribute inside structured data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NestedType {
+    /// How the object repeats (`Single` → one object, `List`/`Set`/`Map` →
+    /// a collection of objects).
+    pub nesting: NestingMode,
+    /// The inner attributes, each carrying its own required/optional/computed/…
+    /// flags (and possibly their own `nested_type`, recursively).
+    pub attributes: Vec<AttributeSchema>,
 }
 
 /// How a nested block may be repeated.

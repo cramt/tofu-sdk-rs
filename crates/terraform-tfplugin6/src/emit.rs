@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use terraform_ir::{
     AttributeSchema, Block, FunctionSignature, IdentityAttribute, IdentitySchema, NestedBlock,
-    NestingMode, Parameter, ProviderSchema,
+    NestedType, NestingMode, Parameter, ProviderSchema,
 };
 
 use crate::tfplugin6::{
@@ -256,10 +256,19 @@ pub fn emit_block(block: &Block) -> schema::Block {
 /// The attribute's `cty` type is serialized to the JSON type-constraint encoding
 /// Terraform expects in the `type` field.
 fn emit_attribute(attr: &AttributeSchema) -> schema::Attribute {
+    // A nested attribute declares its structure via `nested_type` (so inner
+    // dispositions carry); Terraform derives the implied `cty` type from it, so
+    // the `type` field is left empty — mirroring terraform-plugin-framework.
+    let nested_type = attr.nested_type.as_ref().map(emit_object);
+    let r#type = if nested_type.is_some() {
+        Vec::new()
+    } else {
+        attr.ty.to_cty_json_bytes()
+    };
     schema::Attribute {
         name: attr.name.clone(),
-        r#type: attr.ty.to_cty_json_bytes(),
-        nested_type: None,
+        r#type,
+        nested_type,
         description: attr.description.clone().unwrap_or_default(),
         required: attr.required,
         optional: attr.optional,
@@ -269,6 +278,29 @@ fn emit_attribute(attr: &AttributeSchema) -> schema::Attribute {
         deprecated: attr.deprecated.is_some(),
         write_only: attr.write_only,
         deprecation_message: attr.deprecated.clone().unwrap_or_default(),
+    }
+}
+
+/// Lower an IR [`NestedType`] into a [`schema::Object`] (the protocol's nested
+/// attribute type). Inner attributes recurse through [`emit_attribute`].
+fn emit_object(nested: &NestedType) -> schema::Object {
+    schema::Object {
+        attributes: nested.attributes.iter().map(emit_attribute).collect(),
+        nesting: object_nesting_mode(nested.nesting) as i32,
+        // `min_items`/`max_items` are deprecated in the protocol (never used for
+        // validation); leave them at their zero default.
+        ..Default::default()
+    }
+}
+
+/// Map the IR nesting mode to the protocol `Object` nesting enum.
+fn object_nesting_mode(mode: NestingMode) -> schema::object::NestingMode {
+    use schema::object::NestingMode as Pb;
+    match mode {
+        NestingMode::Single => Pb::Single,
+        NestingMode::List => Pb::List,
+        NestingMode::Set => Pb::Set,
+        NestingMode::Map => Pb::Map,
     }
 }
 

@@ -665,6 +665,9 @@ fn attribute_from_field(field: &'static Field) -> Result<AttributeSchema, Reflec
         force_new,
         deprecated,
         default,
+        // The facet frontend models structured data as flat `cty` objects or
+        // nested blocks; nested attributes are a dynamic-seam (TS) concept today.
+        nested_type: None,
     })
 }
 
