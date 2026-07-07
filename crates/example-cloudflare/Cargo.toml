@@ -1,0 +1,39 @@
+[package]
+name = "example-cloudflare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# A real-world provider over the public Cloudflare REST API (api.cloudflare.com
+# /client/v4). Unlike `example-aws` (backing-free) it talks to a *real* remote,
+# and unlike `example-postgres` (a local SQL server) the remote *normalizes*
+# values server-side — which is exactly the case that makes OpenAPI-generated
+# providers (Cloudflare's own included) perpetually diff. This crate is the
+# proof that the SDK's quotient types + `modify_plan` + computed nested blocks
+# make those diffs go away. Phase 1 covers `cloudflare_dns_record`.
+
+[[bin]]
+name = "terraform-provider-cloudflare"
+path = "src/main.rs"
+
+[dependencies]
+facet = { workspace = true }
+facet-json = { workspace = true }
+facet-value = { workspace = true }
+terraform-provider = { workspace = true }
+terraform-runtime = { workspace = true }
+# `terraform::resource("name")` is a struct-payload attribute whose codegen names
+# the `terraform_attrs` crate by path, so it must be a direct dependency.
+terraform-attrs = { workspace = true }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# HTTP client. `rustls-tls` avoids a system OpenSSL dep (Nix-friendly); no `json`
+# feature — request/response bodies go through `facet-json`, never serde, per the
+# workspace's no-serde law.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset"] }
+
+[lints]
+workspace = true
