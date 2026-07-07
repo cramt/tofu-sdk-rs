@@ -269,6 +269,12 @@ fn as_input(mut attr: AttributeSchema, required: bool) -> AttributeSchema {
 /// is no longer a required input (`min_items` drops to 0).
 fn as_computed_block(mut nested: NestedBlock) -> NestedBlock {
     nested.min_items = 0;
+    // `NestingSingle` requires `min_items == max_items`; a read-only single block
+    // is optional output, so drop it to `(0, 0)` rather than leaving a stray
+    // `max_items = 1` from the source (required) block, which would be rejected.
+    if nested.nesting == NestingMode::Single {
+        nested.max_items = 0;
+    }
     nested.block = computed_block(nested.block);
     nested
 }
@@ -574,10 +580,14 @@ fn nested_block_from_field(field: &'static Field) -> Result<NestedBlock, Reflect
         _ => (NestingMode::Single, shape),
     };
 
-    // A single block is capped at one instance; required unless `Option`-wrapped.
+    // In `NestingSingle` mode Terraform requires `min_items == max_items` (they
+    // are legacy SDKv2 fields and a mismatch is rejected at schema load as an
+    // invalid provider schema). So a *required* single block is `(1, 1)` and an
+    // *optional* one is `(0, 0)` — the presence/absence of an optional single
+    // block is carried by its value being null, not by the item bounds.
     // Collections are unbounded (`max_items = 0`) and never required.
     let (min_items, max_items) = match nesting {
-        NestingMode::Single if optional => (0, 1),
+        NestingMode::Single if optional => (0, 0),
         NestingMode::Single => (1, 1),
         _ => (0, 0),
     };
@@ -1062,9 +1072,10 @@ mod tests {
     fn single_block_required_ness_comes_from_the_type() {
         let block = reflect_block::<Firewall>().expect("Firewall reflects");
 
-        // `Option<Meta>` ⇒ optional single block.
+        // `Option<Meta>` ⇒ optional single block. `NestingSingle` requires
+        // `min_items == max_items`, so an optional single block is `(0, 0)`.
         let meta = nested(&block, "meta");
-        assert_eq!((meta.min_items, meta.max_items), (0, 1));
+        assert_eq!((meta.min_items, meta.max_items), (0, 0));
 
         // bare `Meta` ⇒ required single block.
         let policy = nested(&block, "policy");
