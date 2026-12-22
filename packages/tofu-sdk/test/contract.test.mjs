@@ -37,6 +37,7 @@ function inWorkspace(body) {
       return { status: r.status, out: r.stdout + r.stderr };
     };
     body({
+      dir,
       run,
       apply: (config) => run(config, "apply", "-auto-approve"),
       state: () => readFileSync(join(dir, "terraform.tfstate"), "utf8"),
@@ -138,6 +139,27 @@ test("a reordered set gets its spelling back element by element", () => {
       assert.equal(run(config, "plan", "-detailed-exitcode").status, 0);
       assert.equal(run(config, "destroy", "-auto-approve").status, 0);
     }
+  });
+});
+
+test("set elements that a default makes equal converge or are reported", () => {
+  inWorkspace(({ apply, run }) => {
+    const config = (name) =>
+      `resource "contract_duplicates" "a" {\n  ${name} = [{ port = "80" }, { port = "80", proto = "tcp" }]\n}\n`;
+    const plain = run(config("plain"), "plan");
+    assert.match(plain.out, /`plain` contains the same element twice/);
+    const tracked = apply(config("tracked"));
+    assert.equal(tracked.status, 0, tracked.out);
+    assert.equal(run(config("tracked"), "plan", "-detailed-exitcode").status, 0);
+  });
+});
+
+test("an ephemeral whose result is rejected is still closed", () => {
+  inWorkspace(({ dir, run }) => {
+    const log = join(dir, "log");
+    const r = run(`ephemeral "contract_lease" "a" {\n  log = "${log}"\n}\n`, "plan");
+    assert.match(r.out, /open produced an invalid\s+value/);
+    assert.equal(readFileSync(log, "utf8"), "open\nclose\n");
   });
 });
 

@@ -266,8 +266,9 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   attribute may legitimately stay null). Sets are
   rebuilt from config (`plan_sets`), taking computed values from the prior element with
   the same settings (a maximum matching, since unset optional + computed attributes fit
-  anything): core pairs elements without knowing our defaults and gets it wrong. Elements
-  that a default makes equal collapse into one.
+  anything): core pairs elements without knowing our defaults and gets it wrong. Block
+  elements that a default makes equal collapse into one; in a set-nested attribute that
+  is an error, because core counts those.
 - **Stored state may predate an attribute's default.** Handlers get such state with the
   default filled in (`with_defaults`), so read/update/delete can't fail on it, and a
   missing default never forces replacement. A refresh is believed: a handler that just

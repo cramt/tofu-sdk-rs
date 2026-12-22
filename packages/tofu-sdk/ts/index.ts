@@ -943,11 +943,19 @@ export class Provider {
     type M = z.infer<S>;
     const open = adapt(async (config: M) => {
       const opened = await def.open(config);
-      return {
-        result: validateOut(def.schema, opened.result, `ephemeral ${typeName} open`),
-        private: opened.private,
-        renewAt: opened.renewAt,
-      };
+      try {
+        return {
+          result: validateOut(def.schema, opened.result, `ephemeral ${typeName} open`, {
+            writeOnly: def.writeOnly,
+          }),
+          private: opened.private,
+          renewAt: opened.renewAt,
+        };
+      } catch (e) {
+        // Terraform only closes what it saw open.
+        if (def.close && opened.private !== undefined) await def.close(opened.private);
+        throw e;
+      }
     }, def.schema);
     // renew/close receive the raw private handle string, not marshalled JSON.
     const renew: RawHandler = async (err, handle) => {

@@ -11,8 +11,8 @@ use std::time::Duration;
 use facet::Facet;
 use terraform_provider::terraform;
 use terraform_runtime::{
-    async_trait, serve, Computed, Ctx, Diag, Draft, EphemeralFromResource, Provider, Resource,
-    ResourceCtx, ResourceError, TfValue, Timeouts,
+    async_trait, serve, Computed, Ctx, Diag, Draft, Ephemeral, EphemeralError,
+    EphemeralFromResource, Provider, Resource, ResourceCtx, ResourceError, TfValue, Timeouts,
 };
 
 /// A resource whose create and update run the same closure-like body.
@@ -310,12 +310,7 @@ struct TempResource;
 
 impl TempResource {
     fn log(m: &Temp, what: &str) {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&m.log)
-            .unwrap();
-        writeln!(file, "{what}").unwrap();
+        append(&m.log, what);
     }
 }
 
@@ -484,6 +479,48 @@ impl Resource for RulesResource {
     }
 }
 
+/// A hand-written lease with a quotient input; `mode = "forget"` leaves `token` unset.
+#[derive(Facet)]
+#[facet(terraform::ephemeral("contract_lease"))]
+struct Lease {
+    mode: String,
+    log: String,
+    host: Host,
+    token: Computed<String>,
+}
+
+struct LeaseEphemeral;
+
+fn append(path: &str, line: &str) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+#[async_trait]
+impl Ephemeral for LeaseEphemeral {
+    type Model = Lease;
+
+    async fn open(&self, ctx: &mut Ctx, mut config: Lease) -> Result<Lease, EphemeralError> {
+        append(&config.log, "open");
+        ctx.set_private(config.log.clone().into_bytes());
+        match config.mode.as_str() {
+            "forget" => {}
+            "error" => return Err("open failed".into()),
+            _ => config.token = "t".to_string().into(),
+        }
+        Ok(config)
+    }
+
+    async fn close(&self, ctx: &mut Ctx) -> Result<(), EphemeralError> {
+        append(&String::from_utf8_lossy(ctx.private()), "close");
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let provider = Provider::builder()
@@ -500,6 +537,7 @@ async fn main() {
         .resource(AmbiguousResource)
         .resource(SecretResource)
         .ephemeral(EphemeralFromResource(TempResource))
+        .ephemeral(LeaseEphemeral)
         .build()
         .expect("provider definition is valid");
     serve(provider).await.expect("serve");

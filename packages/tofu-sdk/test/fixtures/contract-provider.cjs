@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Fixture for contract.test.mjs: one resource per contract with a real engine.
+const { appendFileSync } = require("node:fs");
 const { z } = require("zod");
 const { Provider, UNKNOWN, isKnown } = require("../../dist/index.js");
 
@@ -119,6 +120,38 @@ new Provider()
     async create(planned) {
       const rule = planned.rule.map((r, i) => ({ ...r, host: r.host?.toLowerCase(), id: `${i}` }));
       return { rule: rule.reverse() };
+    },
+  })
+  // Elements that a default can make equal, with and without a computed field.
+  .resource("contract_duplicates", {
+    schema: z.object({
+      tracked: z
+        .array(
+          z.object({
+            port: z.string(),
+            proto: z.string().default("tcp"),
+            id: z.string().meta({ computed: true }),
+          }),
+        )
+        .optional()
+        .meta({ set: true }),
+      plain: z
+        .array(z.object({ port: z.string(), proto: z.string().default("tcp") }))
+        .optional()
+        .meta({ set: true }),
+    }),
+    async create(planned) {
+      return { ...planned, tracked: planned.tracked?.map((r, i) => ({ ...r, id: `${i}` })) };
+    },
+  })
+  .ephemeral("contract_lease", {
+    schema: z.object({ log: z.string(), token: z.string().meta({ computed: true }) }),
+    async open(config) {
+      appendFileSync(config.log, "open\n");
+      return { result: { ...config }, private: config.log };
+    },
+    async close(log) {
+      appendFileSync(log, "close\n");
     },
   })
   .resource("contract_secret", {

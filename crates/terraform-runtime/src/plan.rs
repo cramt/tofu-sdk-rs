@@ -131,6 +131,7 @@ fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields
     };
     let null = Value::Null;
     for (name, nesting, child) in fields.children() {
+        let is_block = fields.nested_blocks.iter().any(|b| b.name == name);
         let prior = match prior {
             Value::Object(p) => p.get(name).unwrap_or(&null),
             _ => &null,
@@ -142,8 +143,9 @@ fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields
             (NestingMode::Set, Value::Set(items)) => {
                 let mut distinct: Vec<Value> = Vec::with_capacity(items.len());
                 for item in items.iter().map(|i| with_defaults(i, child)) {
-                    // A default can make two elements the same one. Two unknowns are not.
-                    if item.first_unknown().is_some() || !distinct.contains(&item) {
+                    // A default can make two elements the same one (two unknowns are not).
+                    // For a nested attribute core insists on config's element count.
+                    if !is_block || item.first_unknown().is_some() || !distinct.contains(&item) {
                         distinct.push(item);
                     }
                 }
@@ -158,6 +160,35 @@ fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields
             }
         }
     }
+}
+
+/// The path of a set-nested attribute holding the same fully known element twice.
+/// Core merges the two and then blames the provider for the missing one.
+pub fn duplicate_set_element(value: &Value, fields: Fields<'_>) -> Option<Vec<String>> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    fields.children().find_map(|(name, _, child)| {
+        let is_attribute = fields.attributes.iter().any(|a| a.name == name);
+        let nested = object.get(name)?;
+        let elements: Vec<&Value> = match nested {
+            Value::Set(items) | Value::List(items) => items.iter().collect(),
+            Value::Map(entries) => entries.values().collect(),
+            single => vec![single],
+        };
+        let repeated = matches!(nested, Value::Set(_))
+            && is_attribute
+            && (elements.iter().enumerate())
+                .any(|(i, e)| e.first_unknown().is_none() && elements[..i].contains(e));
+        let below = || {
+            elements
+                .iter()
+                .find_map(|e| duplicate_set_element(e, child))
+        };
+        let mut path = if repeated { Vec::new() } else { below()? };
+        path.insert(0, name.to_string());
+        Some(path)
+    })
 }
 
 /// [`aligned_mut`] with the prior counterpart, null where there is none.
@@ -203,6 +234,15 @@ fn carry_computed_set(set: &mut Value, prior: &Value, fields: Fields<'_>) {
     let (Value::Set(items), Value::Set(prior)) = (set, prior) else {
         return;
     };
+    for (prior, item) in prior.iter().zip(matched(items, prior, fields)) {
+        if let Some(item) = item {
+            carry_computed(&mut items[item], prior, fields);
+        }
+    }
+}
+
+/// For each prior element, the item assigned to it by a maximum matching.
+fn matched(items: &[Value], prior: &[Value], fields: Fields<'_>) -> Vec<Option<usize>> {
     let fits: Vec<Vec<usize>> = items
         .iter()
         .map(|item| {
@@ -211,15 +251,11 @@ fn carry_computed_set(set: &mut Value, prior: &Value, fields: Fields<'_>) {
                 .collect()
         })
         .collect();
-    let mut item_of: Vec<Option<usize>> = vec![None; prior.len()];
+    let mut item_of = vec![None; prior.len()];
     for item in 0..items.len() {
         assign(item, &fits, &mut item_of, &mut vec![false; prior.len()]);
     }
-    for (prior, item) in prior.iter().zip(item_of) {
-        if let Some(item) = item {
-            carry_computed(&mut items[item], prior, fields);
-        }
-    }
+    item_of
 }
 
 /// Find `item` a partner, moving already assigned items to another one if that makes
@@ -296,7 +332,7 @@ fn carries(prior: &Value, item: &Value, fields: Fields<'_>) -> bool {
                             .all(|(k, i)| p.get(k).is_some_and(|p| carries(p, i, child)))
                 }
                 (Value::Set(p), Value::Set(i)) => {
-                    p.len() == i.len() && i.iter().all(|i| p.iter().any(|p| carries(p, i, child)))
+                    p.len() == i.len() && matched(i, p, child).iter().all(Option::is_some)
                 }
                 (p, i) => carries(p, i, child),
             }

@@ -529,7 +529,7 @@ impl<R: Resource> ResourceAdapter<R> {
 }
 
 /// Encode a handler's result for the value it was `given`, in the user's spelling.
-fn encode_result<M: Facet<'static>>(
+pub(crate) fn encode_result<M: Facet<'static>>(
     context: &str,
     given: &Value,
     result: &M,

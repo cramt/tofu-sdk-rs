@@ -38,6 +38,10 @@ facet::define_attr_grammar! {
         /// On a `Computed<_>` field: the caller may also set it (optional +
         /// computed). Required and plain optional need no marker, they are the
         /// types `T` and `Option<T>`.
+        ///
+        /// Avoid it inside a set. Elements have no identity beyond their values, so when
+        /// a config changes, nothing tells which of two elements that leave this unset
+        /// was which; a default (or a list or map) has no such ambiguity.
         Optional,
         /// Changing this attribute forces resource replacement.
         ForceNew,

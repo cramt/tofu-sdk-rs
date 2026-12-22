@@ -3613,6 +3613,7 @@ async fn invoke_unknown_action_yields_diagnostic() {
 #[derive(Facet)]
 #[facet(terraform::resource("leaky"))]
 struct Leaky {
+    #[facet(terraform::identity)]
     name: String,
     #[facet(terraform::write_only)]
     password: Option<String>,
@@ -3661,10 +3662,23 @@ impl Resource for LeakyResource {
     }
 }
 
+struct LeakyList;
+
+#[async_trait]
+impl ListResource for LeakyList {
+    type Model = Leaky;
+    type Config = VaultFilter;
+
+    async fn list(&self, _: &mut Ctx, _: VaultFilter) -> Result<Vec<ListItem<Leaky>>, ListError> {
+        Ok(vec![ListItem::new("a", LeakyResource::leak())])
+    }
+}
+
 #[tokio::test]
 async fn no_result_carries_a_write_only_value() {
     let svc = Provider::builder()
         .resource(LeakyResource)
+        .list_resource(LeakyList)
         .build()
         .map(ProviderService::new)
         .expect("provider builds");
@@ -3682,6 +3696,16 @@ async fn no_result_carries_a_write_only_value() {
         let leaked = bytes.windows(7).any(|w| w == b"hunter2");
         assert!(!leaked, "{what} leaked the password");
     };
+
+    let list = tfplugin6::list_resource::Request {
+        type_name: "leaky".into(),
+        config: Some(vault_filter_dv(None)),
+        include_resource_object: true,
+        ..Default::default()
+    };
+    let list = svc.list_resource(Request::new(list)).await.unwrap();
+    let listed = collect_events(list).await.remove(0);
+    clean("list", listed.resource_object);
 
     let read = tfplugin6::read_resource::Request {
         type_name: "leaky".into(),

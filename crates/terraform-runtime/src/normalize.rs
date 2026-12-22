@@ -308,7 +308,12 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
         return;
     }
     // `given`, if `new` is the same value. What the plan left unknown is `new`'s to say.
+    // Something still unknown in `new` was forgotten by the handler, and must stay
+    // visible as that.
     let respelled = |given: &Value, new: &Value, shape| {
+        if new.first_unknown().is_some() {
+            return None;
+        }
         let given = given.clone().unknowns_from(new);
         (terraform_codec::canonicalize_through_shape(shape, &given)
             == terraform_codec::canonicalize_through_shape(shape, new))
@@ -420,6 +425,25 @@ mod tests {
         let mut new = object(s("abc"), [s("x"), s("z")], s("host"), s("r1"));
         keep_spelling(M::SHAPE, &given, &mut new);
         assert_eq!(new, object(s("ABC"), [s("X"), s("z")], s("Host"), s("r1")));
+    }
+
+    #[test]
+    fn a_forgotten_value_stays_unknown() {
+        #[derive(facet::Facet)]
+        #[allow(dead_code)]
+        struct M {
+            id: CiId,
+            token: terraform_value::Computed<String>,
+        }
+        let object = |id: &str| {
+            Value::Object(BTreeMap::from([
+                ("id".to_string(), Value::String(id.into())),
+                ("token".to_string(), Value::Unknown),
+            ]))
+        };
+        let mut new = object("abc");
+        keep_spelling(M::SHAPE, &object("ABC"), &mut new);
+        assert_eq!(new, object("ABC"));
     }
 
     #[test]

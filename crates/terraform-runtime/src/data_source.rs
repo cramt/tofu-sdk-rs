@@ -24,7 +24,7 @@ use terraform_value::Value;
 use crate::builder::BoxFuture;
 use crate::ctx::{current_ctx, Ctx};
 use crate::draft::Draft;
-use crate::resource::{codec_diag, decode, Diag, Diagnostics, Severity};
+use crate::resource::{codec_diag, decode, encode_result, Diag, Diagnostics, Severity};
 
 /// An error returned by a data source read, surfaced to Terraform as an error
 /// diagnostic.
@@ -139,7 +139,7 @@ impl<D: DataSource> DynDataSource for DataSourceAdapter<D> {
             .await
             .map_err(Diag::from)
             .map_err(|d| vec![d])?;
-        to_value(&result).map_err(|e| codec_diag("encode data source state", e))
+        encode_result("encode data source state", &config, &result)
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {

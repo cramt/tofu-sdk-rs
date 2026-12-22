@@ -360,6 +360,25 @@ fn a_refresh_that_forgets_a_value_in_a_set_is_an_error(engine: &'static str) {
     assert!(out.contains("the provider did not set `rule."), "{out}");
 }
 
+fn an_ephemeral_is_closed_exactly_once(engine: &'static str) {
+    for (mode, error) in [
+        ("ok", ""),
+        ("forget", "did not set `token`"),
+        ("error", "open failed"),
+    ] {
+        let w = Workspace::new(engine);
+        let log = w.0.join("log");
+        // The result must also echo `host` the way the config spells it.
+        let cfg = format!(
+            "ephemeral \"contract_lease\" \"a\" {{\n mode = \"{mode}\"\n log = {log:?}\n host = \"ABC\"\n}}\n"
+        );
+        let (code, out) = w.run(&cfg, &["plan"]);
+        assert_eq!(code == 0, mode == "ok", "{mode}: {out}");
+        assert!(out.contains(error), "{mode}: {out}");
+        assert_eq!(fs::read_to_string(log).unwrap(), "open\nclose\n", "{mode}");
+    }
+}
+
 /// The engines differ in what they enforce, so every contract runs on both.
 macro_rules! on_each_engine {
     ($($test:ident),* $(,)?) => {
@@ -373,6 +392,7 @@ macro_rules! on_each_engine {
 }
 
 on_each_engine!(
+    an_ephemeral_is_closed_exactly_once,
     ambiguous_set_elements_converge,
     a_refresh_that_forgets_a_value_in_a_set_is_an_error,
     a_null_computed_attribute_converges,

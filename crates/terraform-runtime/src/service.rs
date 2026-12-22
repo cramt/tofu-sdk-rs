@@ -30,7 +30,10 @@ use tonic::{Request, Response, Status};
 
 use crate::builder::{BoxFuture, Kind, Provider};
 use crate::ctx::{with_ctx, Ctx, CtxOutputs};
-use crate::plan::{apply_modifications, keep_prior, mark_computed_unknown, plan, with_defaults};
+use crate::plan::{
+    apply_modifications, duplicate_set_element, keep_prior, mark_computed_unknown, plan,
+    with_defaults,
+};
 use crate::resource::{Diag, Diagnostics, Severity};
 use crate::state_store::DynStateBackend;
 
@@ -614,6 +617,17 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             }
         }
 
+        if let Some(path) = duplicate_set_element(&plan.planned, block.fields()) {
+            let diag = Diag::error(
+                format!("`{}` contains the same element twice", path.join(".")),
+                "Two elements are equal once their defaults are filled in. Remove one.",
+            );
+            return Ok(Response::new(Resp {
+                diagnostics: pb_diagnostics(vec![diag.at(path)]),
+                ..Default::default()
+            }));
+        }
+
         let planned_identity = self
             .provider
             .resource_identity(&req.type_name)
@@ -980,29 +994,33 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .run("open ephemeral resource", Vec::new(), handler.open(config))
             .await;
         let renew_at = outs.renew_at.map(to_timestamp);
-        match outcome {
-            Ok(result) => match encode_complete(&result, &ty) {
-                Ok(dv) => Ok(Response::new(Resp {
-                    result: Some(dv),
+        let failure = match outcome.map(|result| encode_complete(&result, &ty)) {
+            Ok(Ok(result)) => {
+                return Ok(Response::new(Resp {
+                    result: Some(result),
                     private: outs.private_out,
                     renew_at,
                     diagnostics: pb_diagnostics(outs.warnings),
                     ..Default::default()
-                })),
-                Err(e) => {
-                    let mut diagnostics = pb_diagnostics(outs.warnings);
-                    diagnostics.extend(e);
-                    Ok(Response::new(Resp {
-                        diagnostics,
-                        ..Default::default()
-                    }))
-                }
-            },
-            Err(diags) => Ok(Response::new(Resp {
-                diagnostics: diags_with_warnings(diags, outs),
-                ..Default::default()
-            })),
+                }))
+            }
+            Ok(Err(rejected)) => rejected,
+            Err(diags) => pb_diagnostics(diags),
+        };
+        let mut diagnostics = failure;
+        diagnostics.extend(pb_diagnostics(outs.warnings));
+        // Terraform only closes what it saw open. A handle means there is something to
+        // release, so do that here.
+        if let Some(private) = outs.private_out {
+            let (closed, outs) = self
+                .run("close ephemeral resource", private, handler.close())
+                .await;
+            diagnostics.extend(diags_with_warnings(closed.err().unwrap_or_default(), outs));
         }
+        Ok(Response::new(Resp {
+            diagnostics,
+            ..Default::default()
+        }))
     }
 
     async fn renew_ephemeral_resource(
@@ -1758,6 +1776,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 for item in &mut items {
                     let object = std::mem::replace(&mut item.object, Value::Null);
                     item.object = object.unknowns_to_null();
+                    if let Some(block) = self.provider.resource_block(&req.type_name) {
+                        crate::write_only::strip(&mut item.object, block.fields());
+                    }
                 }
                 // Honor the host's result cap (`limit <= 0` means unbounded).
                 if limit > 0 && items.len() as i64 > limit {

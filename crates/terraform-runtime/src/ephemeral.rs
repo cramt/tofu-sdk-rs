@@ -35,7 +35,9 @@ use terraform_value::Value;
 use crate::builder::BoxFuture;
 use crate::ctx::{current_ctx, Ctx, ResourceCtx};
 use crate::draft::Draft;
-use crate::resource::{codec_diag, decode, Diag, Diagnostics, Resource, ResourceError, Severity};
+use crate::resource::{
+    decode, encode_result, Diag, Diagnostics, Resource, ResourceError, Severity,
+};
 
 /// An error returned by an ephemeral resource operation, surfaced to Terraform
 /// as an error diagnostic.
@@ -115,6 +117,10 @@ pub trait Ephemeral: Send + Sync + 'static {
     /// is interrupted). Use `ctx` to stash a handle for `renew`/`close`
     /// ([`Ctx::set_private`]), request renewal ([`Ctx::renew_after`]), or emit
     /// success warnings.
+    ///
+    /// If `open` fails after setting a handle, or its result is rejected, the runtime
+    /// calls `close` with that handle, since Terraform won't. So set it as soon as
+    /// there is something to release.
     async fn open(&self, ctx: &mut Ctx, config: Self::Model)
         -> Result<Self::Model, EphemeralError>;
 
@@ -186,7 +192,7 @@ impl<E: Ephemeral> DynEphemeral for EphemeralAdapter<E> {
             .await
             .map_err(Diag::from)
             .map_err(|d| vec![d])?;
-        to_value(&result).map_err(|e| codec_diag("encode ephemeral result", e))
+        encode_result("encode ephemeral result", &config, &result)
     }
 
     async fn renew(&self) -> Result<(), Diagnostics> {
