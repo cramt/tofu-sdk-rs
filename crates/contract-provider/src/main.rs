@@ -351,6 +351,81 @@ impl Resource for TempResource {
     }
 }
 
+/// Optional + computed settings in set elements, so elements are ambiguous.
+#[derive(Facet)]
+#[facet(terraform::resource("contract_ambiguous"))]
+struct Ambiguous {
+    /// `"forgets"` makes `read` drop the ids.
+    name: String,
+    #[facet(terraform::block)]
+    rule: HashSet<OpenRule>,
+}
+
+#[derive(Facet, PartialEq, Eq, Hash)]
+struct OpenRule {
+    #[facet(terraform::optional)]
+    cidr: Computed<String>,
+    #[facet(terraform::optional)]
+    proto: Computed<String>,
+    #[facet(terraform::default("rw"))]
+    mode: String,
+    id: Computed<String>,
+}
+
+struct AmbiguousResource;
+
+#[async_trait]
+impl Resource for AmbiguousResource {
+    type Model = Ambiguous;
+
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Ambiguous>,
+        mut m: Ambiguous,
+    ) -> Result<Ambiguous, ResourceError> {
+        let or = |v: Computed<String>, other: &str| match v {
+            Computed::Unknown => other.to_string().into(),
+            known => known,
+        };
+        m.rule = std::mem::take(&mut m.rule)
+            .into_iter()
+            .map(|r| {
+                let (cidr, proto) = (or(r.cidr, "any"), or(r.proto, "tcp"));
+                // Sorts the ambiguous element's wrong partner first.
+                let id = if proto == Computed::Known("icmp".to_string()) {
+                    "0"
+                } else {
+                    "1"
+                };
+                OpenRule {
+                    cidr,
+                    proto,
+                    mode: r.mode,
+                    id: id.to_string().into(),
+                }
+            })
+            .collect();
+        Ok(m)
+    }
+
+    async fn read(
+        &self,
+        _ctx: &mut Ctx,
+        mut m: Ambiguous,
+    ) -> Result<Option<Ambiguous>, ResourceError> {
+        if m.name == "forgets" {
+            m.rule = std::mem::take(&mut m.rule)
+                .into_iter()
+                .map(|r| OpenRule {
+                    id: Computed::Unknown,
+                    ..r
+                })
+                .collect();
+        }
+        Ok(Some(m))
+    }
+}
+
 /// Quotients and computed values inside set elements, and an update that forgets.
 #[derive(Facet)]
 #[facet(terraform::resource("contract_rules"))]
@@ -422,6 +497,7 @@ async fn main() {
         .resource(FlakyResource)
         .resource(EvolvedResource)
         .resource(RulesResource)
+        .resource(AmbiguousResource)
         .resource(SecretResource)
         .ephemeral(EphemeralFromResource(TempResource))
         .build()

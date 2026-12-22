@@ -103,6 +103,24 @@ new Provider()
       if (!prior.id) throw new Error("no id to delete");
     },
   })
+  // An API that lowercases hosts and returns a set in its own order.
+  .resource("contract_reorders", {
+    schema: z.object({
+      rule: z
+        .array(
+          z.object({
+            port: z.string(),
+            host: z.string().transform((s) => s.toLowerCase()).optional(),
+            id: z.string().meta({ computed: true }),
+          }),
+        )
+        .meta({ set: true }),
+    }),
+    async create(planned) {
+      const rule = planned.rule.map((r, i) => ({ ...r, host: r.host?.toLowerCase(), id: `${i}` }));
+      return { rule: rule.reverse() };
+    },
+  })
   .resource("contract_secret", {
     schema: z.object({ name: z.string(), password: z.string().meta({ writeOnly: true }) }),
     async create(planned) {

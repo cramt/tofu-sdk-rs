@@ -433,7 +433,7 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
   // normally the one at its index.
   const element = (inner: z.ZodType, from: unknown[]) => (r: unknown, i: number) => {
     const candidates = [from[i], ...from].map((g) => respell(inner, g, r));
-    const settled = (v: unknown) => from.some((g) => covers(g, v));
+    const settled = (v: unknown) => from.some((g) => covers(inner, g, v));
     return candidates.find(settled) ?? candidates[0];
   };
   switch (d.type) {
@@ -465,14 +465,27 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
   }
 }
 
-/** Whether `value` has everything `given` sets (null: the provider fills it in). */
-function covers(given: unknown, value: unknown): boolean {
-  if (given === null || given === undefined) return true;
-  if (typeof given !== "object" || typeof value !== "object" || value === null) {
-    return given === value;
+/** Whether `value` is `given`, but for the computed values `given` leaves open. */
+function covers(t: z.ZodType, given: unknown, value: unknown): boolean {
+  const { core, meta } = peel(t);
+  if (!isKnown(given)) return meta.computed === true || !isKnown(value);
+  if (!isKnown(value)) return false;
+  const d = zdef(core);
+  if (d.type === "object") {
+    return Object.entries(d.shape ?? {}).every(([k, ft]) =>
+      covers(
+        ft,
+        (given as Record<string, unknown>)[k],
+        (value as Record<string, unknown>)[k],
+      ),
+    );
   }
-  if (given instanceof Set) return JSON.stringify([...given]) === JSON.stringify([...(value as Set<unknown>)]);
-  return Object.entries(given).every(([k, g]) => covers(g, (value as Record<string, unknown>)[k]));
+  if (Array.isArray(given) && Array.isArray(value)) {
+    return (
+      given.length === value.length && given.every((g, i) => covers(d.element!, g, value[i]))
+    );
+  }
+  return toWireJson(given) === toWireJson(value);
 }
 
 /** The dispositions along an issue's path, for judging a null in a result. */

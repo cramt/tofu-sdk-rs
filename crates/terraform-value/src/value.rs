@@ -228,7 +228,7 @@ impl Value {
     }
 
     /// Replace every unknown with the value at the same place in `other`, or null if
-    /// there is none.
+    /// there is none. A set element's place is the one it equals once filled in.
     pub fn unknowns_from(self, other: &Value) -> Value {
         match (self, other) {
             (Value::Unknown, other) => other.clone().unknowns_to_null(),
@@ -253,6 +253,15 @@ impl Value {
                     .into_iter()
                     .enumerate()
                     .map(|(i, v)| v.unknowns_from(o.get(i).unwrap_or(&Value::Null)))
+                    .collect(),
+            ),
+            (Value::Set(items), Value::Set(o)) => Value::Set(
+                items
+                    .into_iter()
+                    .map(|v| {
+                        let same = o.iter().find(|o| v.clone().unknowns_from(o) == **o);
+                        same.cloned().unwrap_or(v).unknowns_to_null()
+                    })
                     .collect(),
             ),
             (value, _) => value.unknowns_to_null(),
@@ -326,6 +335,23 @@ mod tests {
         let list =
             |a: &str, b: &str| Value::List(vec![Value::String(a.into()), Value::String(b.into())]);
         assert_ne!(list("a", "b"), list("b", "a"), "lists stay ordered");
+    }
+
+    #[test]
+    fn unknowns_are_filled_from_the_matching_set_element() {
+        let e = |port: &str, id: Value| {
+            Value::Object(BTreeMap::from([
+                ("port".to_string(), Value::String(port.into())),
+                ("id".to_string(), id),
+            ]))
+        };
+        let id = |v: &str| Value::String(v.into());
+        let old = Value::Set(vec![e("80", id("a")), e("81", id("b"))]);
+        let new = Value::Set(vec![e("81", Value::Unknown), e("82", Value::Unknown)]);
+        assert_eq!(
+            new.unknowns_from(&old),
+            Value::Set(vec![e("81", id("b")), e("82", Value::Null)])
+        );
     }
 
     #[test]

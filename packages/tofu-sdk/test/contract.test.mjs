@@ -125,6 +125,22 @@ test("results are forgiving about spelling and defaults, not about lost values",
   });
 });
 
+test("a reordered set gets its spelling back element by element", () => {
+  inWorkspace(({ apply, run, state }) => {
+    for (const rules of [
+      `{ port = "80" }, { port = "80", host = "AAA" }`,
+      `{ port = "80", host = "AAA" }, { port = "80" }`,
+    ]) {
+      const config = `resource "contract_reorders" "a" {\n  rule = [${rules}]\n}\n`;
+      const r = apply(config);
+      assert.equal(r.status, 0, r.out);
+      assert.match(state(), /"host": "AAA"/);
+      assert.equal(run(config, "plan", "-detailed-exitcode").status, 0);
+      assert.equal(run(config, "destroy", "-auto-approve").status, 0);
+    }
+  });
+});
+
 test("a required write-only attribute survives an echoing read", () => {
   inWorkspace(({ apply, run, state }) => {
     const config = `resource "contract_secret" "a" {\n  name = "a"\n  password = "hunter2"\n}\n`;

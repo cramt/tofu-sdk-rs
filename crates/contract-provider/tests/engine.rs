@@ -340,6 +340,26 @@ fn an_update_that_forgets_a_known_value_does_not_erase_it(engine: &'static str) 
     assert_eq!(code, 0, "{out}");
 }
 
+fn ambiguous(name: &str) -> String {
+    format!(
+        "resource \"contract_ambiguous\" \"a\" {{\n name = \"{name}\"\n rule {{\n  cidr = \"any\"\n }}\n rule {{\n  proto = \"icmp\"\n }}\n rule {{\n  cidr = \"any\"\n  mode = \"rw\"\n }}\n}}\n"
+    )
+}
+
+fn ambiguous_set_elements_converge(engine: &'static str) {
+    let w = Workspace::new(engine);
+    w.apply(&ambiguous("a"));
+    w.converged(&ambiguous("a"));
+}
+
+fn a_refresh_that_forgets_a_value_in_a_set_is_an_error(engine: &'static str) {
+    let w = Workspace::new(engine);
+    w.apply(&ambiguous("forgets"));
+    let (code, out) = w.run(&ambiguous("forgets"), &["plan"]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("the provider did not set `rule."), "{out}");
+}
+
 /// The engines differ in what they enforce, so every contract runs on both.
 macro_rules! on_each_engine {
     ($($test:ident),* $(,)?) => {
@@ -353,6 +373,8 @@ macro_rules! on_each_engine {
 }
 
 on_each_engine!(
+    ambiguous_set_elements_converge,
+    a_refresh_that_forgets_a_value_in_a_set_is_an_error,
     a_null_computed_attribute_converges,
     defaults_apply_whenever_config_is_unset,
     replacement_keeps_configured_optional_computed_values,

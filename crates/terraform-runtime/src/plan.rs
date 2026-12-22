@@ -57,8 +57,8 @@ pub fn plan(prior: &Value, mut proposed: Value, config: &Value, fields: Fields<'
 
     let mut planned = proposed;
     if !replace.is_empty() {
-        planned = config.clone();
-        apply_defaults(&mut planned, config, fields);
+        planned = with_defaults(config, fields);
+        plan_sets(&mut planned, config, &Value::Null, fields);
         crate::write_only::strip(&mut planned, fields);
     }
     if !replace.is_empty() || planned != *prior {
@@ -140,8 +140,14 @@ fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields
         };
         match (nesting, config) {
             (NestingMode::Set, Value::Set(items)) => {
-                let items = items.iter().map(|i| with_defaults(i, child)).collect();
-                *nested = Value::Set(items);
+                let mut distinct: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items.iter().map(|i| with_defaults(i, child)) {
+                    // A default can make two elements the same one. Two unknowns are not.
+                    if item.first_unknown().is_some() || !distinct.contains(&item) {
+                        distinct.push(item);
+                    }
+                }
+                *nested = Value::Set(distinct);
                 carry_computed_set(nested, prior, child);
             }
             (NestingMode::Set, _) => {}
@@ -189,16 +195,51 @@ fn aligned3<'a>(
 
 /// Give each element of `set` the computed values of the prior element that has all
 /// of its settings.
+///
+/// An element that leaves optional + computed attributes unset can fit several prior
+/// ones, so this is a maximum matching, not first come first served: if the config did
+/// not change, every element finds a partner and the plan is exactly the prior state.
 fn carry_computed_set(set: &mut Value, prior: &Value, fields: Fields<'_>) {
     let (Value::Set(items), Value::Set(prior)) = (set, prior) else {
         return;
     };
-    let mut rest: Vec<&Value> = prior.iter().collect();
-    for item in items {
-        if let Some(i) = rest.iter().position(|p| carries(p, item, fields)) {
-            carry_computed(item, rest.remove(i), fields);
+    let fits: Vec<Vec<usize>> = items
+        .iter()
+        .map(|item| {
+            (0..prior.len())
+                .filter(|&p| carries(&prior[p], item, fields))
+                .collect()
+        })
+        .collect();
+    let mut item_of: Vec<Option<usize>> = vec![None; prior.len()];
+    for item in 0..items.len() {
+        assign(item, &fits, &mut item_of, &mut vec![false; prior.len()]);
+    }
+    for (prior, item) in prior.iter().zip(item_of) {
+        if let Some(item) = item {
+            carry_computed(&mut items[item], prior, fields);
         }
     }
+}
+
+/// Find `item` a partner, moving already assigned items to another one if that makes
+/// room (Kuhn's augmenting path).
+fn assign(
+    item: usize,
+    fits: &[Vec<usize>],
+    item_of: &mut [Option<usize>],
+    tried: &mut [bool],
+) -> bool {
+    for &p in &fits[item] {
+        if std::mem::replace(&mut tried[p], true) {
+            continue;
+        }
+        if item_of[p].is_none_or(|other| assign(other, fits, item_of, tried)) {
+            item_of[p] = Some(item);
+            return true;
+        }
+    }
+    false
 }
 
 /// Fill the provider-filled attributes `value` leaves unset from `prior`.
@@ -1019,6 +1060,54 @@ mod tests {
         let p = super::plan(&old, old.clone(), &old, block.fields());
         assert!(p.requires_replace.is_empty());
         assert_eq!(p.planned, state(s("eu")), "an in-place update records it");
+    }
+
+    #[test]
+    fn ambiguous_set_elements_are_matched_as_a_whole() {
+        let attr = |name: &str, d: Disposition| AttributeSchema::new(name, Type::String, d);
+        let block = Block {
+            attributes: Vec::new(),
+            nested_blocks: vec![NestedBlock {
+                name: "rule".into(),
+                nesting: NestingMode::Set,
+                block: Block {
+                    attributes: vec![
+                        attr("cidr", Disposition::OptionalComputed),
+                        attr("proto", Disposition::OptionalComputed),
+                        attr("mode", Disposition::Default(s("rw"))),
+                        attr("id", Disposition::Computed),
+                    ],
+                    nested_blocks: Vec::new(),
+                },
+                min_items: 0,
+                max_items: 0,
+            }],
+        };
+        let r = |cidr: Value, proto: Value, mode: Value, id: Value| {
+            obj(&[("cidr", cidr), ("proto", proto), ("mode", mode), ("id", id)])
+        };
+        let rules = |items: Vec<Value>| obj(&[("rule", Value::Set(items))]);
+        let null = || Value::Null;
+        // `{cidr = any}` fits both prior rules, `{proto = icmp}` only one of them.
+        let mut prior = vec![
+            r(s("any"), s("icmp"), s("rw"), s("0")),
+            r(s("any"), s("tcp"), s("rw"), s("1")),
+        ];
+        let mut config = vec![
+            r(s("any"), null(), null(), null()),
+            r(null(), s("icmp"), null(), null()),
+            // The same element as the first, once `mode` has its default.
+            r(s("any"), null(), s("rw"), null()),
+        ];
+        for _ in 0..2 {
+            for _ in 0..3 {
+                config.rotate_left(1);
+                let (prior, config) = (rules(prior.clone()), rules(config.clone()));
+                let p = super::plan(&prior, config.clone(), &config, block.fields());
+                assert_eq!(p.planned, prior);
+            }
+            prior.reverse();
+        }
     }
 
     #[test]

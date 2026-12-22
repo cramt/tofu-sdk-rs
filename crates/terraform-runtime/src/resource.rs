@@ -274,6 +274,9 @@ pub struct PlanModifications {
     /// one, plan the prior so Terraform sees no spurious change. The typed path
     /// derives this from a quotient type ([`Resource::semantic_equality`]); a
     /// dynamic frontend (e.g. the Node binding) can request it directly here.
+    ///
+    /// Not supported inside a set: its elements have no index that means the same
+    /// thing in prior and proposed state.
     pub keep_prior: Vec<Path>,
 }
 
