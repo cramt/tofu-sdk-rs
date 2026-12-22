@@ -146,7 +146,7 @@ fn an_integer_that_does_not_fit_fails_validation() {
         &["validate"],
     );
     assert_ne!(code, 0);
-    assert!(out.contains("70000 does not fit in `u16`"), "{out}");
+    assert!(out.contains("number does not fit in `u16`"), "{out}");
 }
 
 #[test]
@@ -168,10 +168,13 @@ fn a_quotient_attribute_can_become_unknown() {
     let cfg = format!(
         "{UNKNOWN}resource \"contract_quotient\" \"a\" {{\n name = \"a\"\n alias = terraform_data.t.output\n}}\n"
     );
-    // The provider returns the canonical spelling, so this checks the plan only.
     let (code, out) = w.run(&cfg, &["plan", "-detailed-exitcode"]);
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("alias = (known after apply)"), "{out}");
+    // The handler only ever sees `hello`; state keeps what the user wrote.
+    w.apply(&cfg);
+    assert!(w.state().contains("\"alias\": \"Hello\""), "{}", w.state());
+    w.converged(&cfg);
 }
 
 #[test]
@@ -226,4 +229,109 @@ fn private_state_survives_updates_and_failures() {
     w.apply_fails(&flaky("error"), "update failed");
     assert!(kept(&w), "lost by a failed update");
     w.apply(&flaky("ok"));
+}
+
+#[test]
+fn state_from_before_a_default_existed_still_works() {
+    let w = Workspace::new();
+    let cfg = "resource \"contract_evolved\" \"a\" {\n name = \"a\"\n}\n";
+    let age = || {
+        w.apply(cfg);
+        let old = w.state().replace("\"region\": \"eu\"", "\"region\": null");
+        assert!(old.contains("\"region\": null"));
+        fs::write(w.0.join("terraform.tfstate"), old).unwrap();
+    };
+    age();
+    // The remote object never got the default, so introducing it is a change.
+    let (code, out) = w.run(cfg, &["plan", "-detailed-exitcode"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("+ region = \"eu\""), "{out}");
+    w.apply(cfg);
+    w.converged(cfg);
+    for args in [
+        &["destroy", "-auto-approve"][..],
+        &["destroy", "-auto-approve", "-refresh=false"],
+    ] {
+        age();
+        let (code, out) = w.run(cfg, args);
+        assert_eq!(code, 0, "{out}");
+    }
+}
+
+#[test]
+fn a_default_inside_a_set_element_comes_back() {
+    let w = Workspace::new();
+    let cfg = |proto: &str| {
+        format!(
+            "resource \"contract_evolved\" \"a\" {{\n name = \"a\"\n rule {{\n  port = \"80\"\n{proto}\n }}\n}}\n"
+        )
+    };
+    w.apply(&cfg("  proto = \"udp\""));
+    let out = w.apply(&cfg(""));
+    assert!(out.contains("0 added, 1 changed"), "{out}");
+    assert!(w.state().contains("\"proto\": \"tcp\""));
+    w.converged(&cfg(""));
+}
+
+#[test]
+fn a_draft_with_one_unknown_element_is_unknown_not_a_panic() {
+    let w = Workspace::new();
+    w.apply(&format!(
+        "{UNKNOWN}resource \"contract_secret\" \"a\" {{\n name = \"a\"\n tags = [terraform_data.t.output]\n}}\n"
+    ));
+}
+
+#[test]
+fn secrets_stay_out_of_diagnostics_and_state() {
+    let w = Workspace::new();
+    let (code, out) = w.run(
+        "resource \"contract_secret\" \"a\" {\n name = \"a\"\n pin = 987654\n}\n",
+        &["validate"],
+    );
+    assert_ne!(code, 0);
+    assert!(out.contains("does not fit"), "{out}");
+    assert!(
+        !out.contains("`: 987654") && !out.contains("987654 does"),
+        "{out}"
+    );
+
+    let (code, out) = w.run(
+        "resource \"contract_secret\" \"a\" {\n name = \"a\"\n}\n",
+        &["import", "contract_secret.a", "a"],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(!w.state().contains("hunter2"));
+}
+
+#[test]
+fn a_failed_ephemeral_open_deletes_what_it_created() {
+    for (mode, error) in [
+        ("error", "create failed"),
+        ("panic", "create panicked"),
+        ("forget", "did not set `id`"),
+        ("forget optional", "did not set `extra`"),
+        ("ok", ""),
+    ] {
+        let w = Workspace::new();
+        let log = w.0.join("log");
+        let cfg = format!(
+            "ephemeral \"contract_temp\" \"a\" {{\n mode = \"{mode}\"\n log = {log:?}\n}}\n"
+        );
+        let (code, out) = w.run(&cfg, &["plan"]);
+        assert_eq!(code == 0, mode == "ok", "{mode}: {out}");
+        assert!(out.contains(error), "{mode}: {out}");
+        let log = fs::read_to_string(log).unwrap();
+        assert_eq!(log, "create\ndelete t-1\n", "{mode}");
+    }
+}
+
+#[test]
+fn an_unknown_provider_setting_is_not_mistaken_for_unset() {
+    let w = Workspace::new();
+    w.apply_fails(
+        &format!(
+            "{UNKNOWN}provider \"contract\" {{\n region = terraform_data.t.output\n}}\nresource \"contract_nullable\" \"a\" {{\n name = \"a\"\n}}\n"
+        ),
+        "`region`: value is not known yet",
+    );
 }

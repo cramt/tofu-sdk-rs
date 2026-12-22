@@ -49,7 +49,9 @@ impl<M: Facet<'static>> Draft<M> {
         from_value(&self.value).ok()
     }
 
-    /// One attribute, with its known/unknown/null state.
+    /// One attribute, with its known/unknown/null state. A collection or object with
+    /// an unknown anywhere inside is unknown, unless `T` can hold it
+    /// (`Vec<TfValue<_>>`).
     ///
     /// # Panics
     ///
@@ -72,10 +74,11 @@ impl<M: Facet<'static>> Draft<M> {
         match value {
             Value::Unknown => TfValue::Unknown,
             Value::Null => TfValue::Null,
-            known => TfValue::Known(
-                from_value(known)
-                    .unwrap_or_else(|e| panic!("reading {path:?} from the draft: {e}")),
-            ),
+            known => match from_value(known) {
+                Ok(v) => TfValue::Known(v),
+                Err(e) if matches!(e.kind, TypedErrorKind::Unknown(_)) => TfValue::Unknown,
+                Err(e) => panic!("reading {path:?} from the draft: {e}"),
+            },
         }
     }
 }
@@ -110,6 +113,26 @@ mod tests {
         assert!(d.complete().is_none());
         assert_eq!(d.get::<String>("name"), TfValue::Unknown);
         assert_eq!(d.get::<u16>("port"), TfValue::Known(80));
+    }
+
+    #[test]
+    fn an_unknown_element_makes_the_collection_unknown() {
+        #[derive(Facet)]
+        struct Tags {
+            #[allow(dead_code)]
+            tags: Vec<String>,
+        }
+        let tags = Value::List(vec![Value::String("a".into()), Value::Unknown]);
+        let d: Draft<Tags> = Draft::new(
+            "decode",
+            Value::Object(BTreeMap::from([("tags".to_string(), tags)])),
+        )
+        .unwrap();
+        assert_eq!(d.get::<Vec<String>>("tags"), TfValue::Unknown);
+        assert_eq!(
+            d.get::<Vec<TfValue<String>>>("tags"),
+            TfValue::Known(vec![TfValue::Known("a".into()), TfValue::Unknown])
+        );
     }
 
     #[test]

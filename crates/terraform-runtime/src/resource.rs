@@ -13,7 +13,7 @@ use facet::Facet;
 use terraform_codec::{from_value, to_value, TypedError};
 use terraform_value::{NotYetKnown, Value};
 
-use crate::normalize::Canon;
+use crate::normalize::{keep_spelling, Canon};
 
 use crate::builder::BoxFuture;
 use crate::ctx::{current_ctx, Ctx, ResourceCtx};
@@ -525,6 +525,17 @@ impl<R: Resource> ResourceAdapter<R> {
     }
 }
 
+/// Encode a handler's result for the value it was `given`, in the user's spelling.
+fn encode_result<M: Facet<'static>>(
+    context: &str,
+    given: &Value,
+    result: &M,
+) -> Result<Value, Diagnostics> {
+    let mut value = to_value(result).map_err(|e| codec_diag(context, e))?;
+    keep_spelling(M::SHAPE, given, &mut value);
+    Ok(value)
+}
+
 /// Convert a typed decode error into a diagnostic pointed at its attribute.
 pub(crate) fn decode_diag(context: &str, e: TypedError) -> Diagnostics {
     vec![Diag::error(format!("failed to {context}"), e.to_string()).at(e.path)]
@@ -560,7 +571,7 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
             .create(&mut ctx, model)
             .await
             .map_err(Diagnostics::from)?;
-        to_value(&result).map_err(|e| codec_diag("encode new state", e))
+        encode_result("encode new state", &planned, &result)
     }
 
     async fn read(&self, current: Value) -> Result<Option<Value>, Diagnostics> {
@@ -572,9 +583,9 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
             .await
             .map_err(Diagnostics::from)?
         {
-            Some(refreshed) => Ok(Some(
-                to_value(&refreshed).map_err(|e| codec_diag("encode refreshed state", e))?,
-            )),
+            Some(refreshed) => {
+                encode_result("encode refreshed state", &current, &refreshed).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -588,7 +599,7 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
             .update(&mut ctx, planned_model, prior_model)
             .await
             .map_err(Diagnostics::from)?;
-        to_value(&result).map_err(|e| codec_diag("encode new state", e))
+        encode_result("encode new state", &planned, &result)
     }
 
     async fn delete(&self, prior: Value) -> Result<(), Diagnostics> {

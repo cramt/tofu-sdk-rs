@@ -402,7 +402,7 @@ await new Provider()
   .config({
     schema: z.object({ api_token: z.string().optional() }),
     async configure(cfg) {
-      client = new ApiClient(cfg.api_token ?? process.env.API_TOKEN!);
+      client = new ApiClient(isKnown(cfg.api_token) ? cfg.api_token : process.env.API_TOKEN!);
     },
   })
   .resource("example_api_token", {

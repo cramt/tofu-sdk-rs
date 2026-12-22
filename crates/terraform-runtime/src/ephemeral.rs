@@ -23,10 +23,12 @@
 //! typed `Model`. The erased [`DynEphemeral`] is what the gRPC service dispatches
 //! to for `Open`/`Renew`/`Close`/`ValidateEphemeralResourceConfig`.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use facet::Facet;
+use futures_util::FutureExt as _;
 use terraform_codec::{from_value, to_value};
 use terraform_value::Value;
 
@@ -235,6 +237,26 @@ impl<E: Ephemeral> DynEphemeral for EphemeralAdapter<E> {
 /// reconstruct it and call `delete` — the protocol gives `close` nothing else.
 pub struct EphemeralFromResource<R>(pub R);
 
+impl<R: Resource> EphemeralFromResource<R> {
+    /// Delete an object whose `open` is about to fail, going by what `create`
+    /// returned and checkpointed. Without either there is nothing to go by.
+    async fn clean_up(&self, ctx: &mut Ctx, returned: Option<Value>) {
+        let checkpoint = ctx.take_checkpoint();
+        let state = match (returned, checkpoint) {
+            (Some(r), c) => r.unknowns_from(&c.unwrap_or(Value::Null)),
+            (None, Some(c)) => c,
+            (None, None) => return,
+        };
+        let failed = match from_value(&state) {
+            Ok(model) => self.0.delete(ctx, model).await.err().map(|e| e.summary),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(reason) = failed {
+            ctx.warn("could not clean up a half-created object", reason);
+        }
+    }
+}
+
 #[async_trait]
 impl<R: Resource> Ephemeral for EphemeralFromResource<R> {
     type Model = R::Model;
@@ -244,33 +266,38 @@ impl<R: Resource> Ephemeral for EphemeralFromResource<R> {
         ctx: &mut Ctx,
         config: Self::Model,
     ) -> Result<Self::Model, EphemeralError> {
-        let created = match self
-            .0
-            .create(&mut ResourceCtx::new(ctx.clone()), config)
-            .await
-        {
-            Ok(created) => created,
-            Err(e) => {
-                // No state will remember a half-created object, so clean it up now.
-                if let Some(partial) = ctx.take_checkpoint() {
-                    match from_value(&partial) {
-                        Ok(partial) => {
-                            if let Err(e) = self.0.delete(ctx, partial).await {
-                                ctx.warn("could not clean up a half-created object", e.summary);
-                            }
-                        }
-                        Err(e) => {
-                            ctx.warn("could not clean up a half-created object", e.to_string())
-                        }
-                    }
-                }
+        // Nothing but `close` ever deletes the object, and Terraform only calls that
+        // after a successful open. So every other way out of here has to delete
+        // whatever exists already.
+        let mut resource_ctx = ResourceCtx::new(ctx.clone());
+        let create = self.0.create(&mut resource_ctx, config);
+        let created = match AssertUnwindSafe(create).catch_unwind().await {
+            Ok(Ok(created)) => created,
+            Ok(Err(e)) => {
+                self.clean_up(ctx, None).await;
                 return Err(e.into());
             }
+            Err(panic) => {
+                self.clean_up(ctx, None).await;
+                std::panic::resume_unwind(panic)
+            }
         };
-        let json = facet_json::to_string(&created).map_err(|e| {
-            EphemeralError::new("failed to record ephemeral handle").with_detail(e.to_string())
-        })?;
-        ctx.set_private(json.into_bytes());
+        let state = to_value(&created).ok();
+        if let Some(path) = state.as_ref().and_then(Value::first_unknown) {
+            self.clean_up(ctx, state).await;
+            return Err(EphemeralError::new(format!(
+                "the provider did not set `{}`",
+                path.join(".")
+            )));
+        }
+        match facet_json::to_string(&created) {
+            Ok(json) => ctx.set_private(json.into_bytes()),
+            Err(e) => {
+                self.clean_up(ctx, state).await;
+                return Err(EphemeralError::new("failed to record ephemeral handle")
+                    .with_detail(e.to_string()));
+            }
+        }
         Ok(created)
     }
 

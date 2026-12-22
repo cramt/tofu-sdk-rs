@@ -227,6 +227,23 @@ impl Value {
         }
     }
 
+    /// Replace every unknown with the value at the same place in `other`, or null if
+    /// there is none.
+    pub fn unknowns_from(self, other: &Value) -> Value {
+        match (self, other) {
+            (Value::Unknown, other) => other.clone().unknowns_to_null(),
+            (Value::Object(m), Value::Object(o)) => Value::Object(
+                m.into_iter()
+                    .map(|(k, v)| {
+                        let v = v.unknowns_from(o.get(&k).unwrap_or(&Value::Null));
+                        (k, v)
+                    })
+                    .collect(),
+            ),
+            (value, _) => value.unknowns_to_null(),
+        }
+    }
+
     /// Best-effort inference of a concrete [`Type`] from this value.
     ///
     /// Used when encoding a value into a `DynamicPseudoType` schema slot, where

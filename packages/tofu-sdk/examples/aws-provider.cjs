@@ -38,7 +38,7 @@ new Provider()
   .config({
     schema: z.object({ region: z.string().optional() }),
     async configure(config) {
-      region = config.region || "us-east-1";
+      region = isKnown(config.region) ? config.region : "us-east-1";
     },
     validate(config) {
       if (config.region === "bad") {

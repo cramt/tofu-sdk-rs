@@ -908,7 +908,7 @@ struct JsConfigure {
 #[async_trait]
 impl DynConfigure for JsConfigure {
     async fn configure(&self, config: Value) -> std::result::Result<(), Diagnostics> {
-        call_handler(&self.configure, &config, "configure").await?;
+        call_with_draft(&self.configure, &config, "configure").await?;
         Ok(())
     }
 }

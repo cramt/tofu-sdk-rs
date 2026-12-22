@@ -41,12 +41,14 @@ import {
   fieldCty,
   type FieldName,
   functionSignatureJson,
+  metaAt,
   paramNames,
   parseDraft,
   type Path,
   type PlanModificationResult,
   reviveDraft,
   reviveSets,
+  sameQuotient,
   schemaJson,
   searchKeysOf,
   setReplacer,
@@ -210,13 +212,56 @@ export interface ResourceCtx<M> extends HandlerCtx {
  */
 type Validate<C> = (config: Draft<C>) => Diagnostic[] | void | Promise<Diagnostic[] | void>;
 
-/** Validate a handler's return value against its schema, surfacing failures. */
-function validateOut<S extends z.ZodType>(schema: S, value: unknown, ctx: string): z.infer<S> {
-  const result = schema.safeParse(value);
-  if (!result.success) {
-    throw new Error(`${ctx} produced an invalid value: ${result.error.message}`);
+/** Copy into `raw` what parsing added (a `.default(…)` the handler left out). */
+function fillAbsent(raw: unknown, parsed: unknown): unknown {
+  const plain = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && Object.getPrototypeOf(v) === Object.prototype;
+  if (!plain(raw) || !plain(parsed)) return raw;
+  const out = { ...raw };
+  for (const [key, value] of Object.entries(parsed)) {
+    out[key] = out[key] === undefined ? value : fillAbsent(out[key], value);
   }
-  return result.data;
+  return out;
+}
+
+/**
+ * Validate a handler's return value against its schema, surfacing failures.
+ *
+ * Returns what the handler returned, not what Zod made of it: a transform's output
+ * is the canonical form, while Terraform wants the value as the user spelled it.
+ *
+ * Null passes where state holds null by design whatever the type says: write-only
+ * attributes, and with `stored` also a computed attribute that has no value (a
+ * checkpointed or imported object).
+ */
+function validateOut<S extends z.ZodType>(
+  schema: S,
+  value: unknown,
+  ctx: string,
+  { stored = false, computed = [], writeOnly = [] }: OutputRules = {},
+): z.infer<S> {
+  const result = schema.safeParse(value);
+  if (result.success) return fillAbsent(value, result.data) as z.infer<S>;
+  const issues = result.error.issues.filter(({ path }) => {
+    const at = path.reduce<unknown>((v, step) => (v as Record<PropertyKey, unknown>)?.[step], value);
+    if (at !== null && at !== undefined) return true;
+    const metas = metaAt(schema, path);
+    const named = (names: string[]) => names.includes(String(path[0]));
+    return !(
+      metas.some((m) => m.writeOnly) ||
+      named(writeOnly) ||
+      (stored && (metas.some((m) => m.computed) || named(computed)))
+    );
+  });
+  if (issues.length === 0 && result.error.issues.length > 0) return value as z.infer<S>;
+  throw new Error(`${ctx} produced an invalid value: ${JSON.stringify(issues, null, 2)}`);
+}
+
+/** Which nulls {@link validateOut} accepts. The arrays are the legacy dispositions. */
+interface OutputRules {
+  stored?: boolean;
+  computed?: string[];
+  writeOnly?: string[];
 }
 
 // --- author-facing definitions ---------------------------------------------
@@ -432,7 +477,12 @@ export interface Action<S extends z.ZodObject<z.ZodRawShape>> {
 /** Provider-level configuration; `configure` runs once at `ConfigureProvider`. */
 export interface ProviderConfig<S extends z.ZodObject<z.ZodRawShape>> {
   schema: S;
-  configure(config: z.infer<S>): Promise<void>;
+  /**
+   * Set the provider up. During a plan the block may refer to resources that do not
+   * exist yet, so values can be `UNKNOWN`: a provider that treats that as "unset"
+   * would plan against the wrong target.
+   */
+  configure(config: Draft<z.infer<S>>): Promise<void>;
   /** Validate the provider block, returning diagnostics. Runs before `configure`. */
   validate?: Validate<z.infer<S>>;
 }
@@ -593,10 +643,11 @@ export class Provider {
   config<S extends z.ZodObject<z.ZodRawShape>>(def: ProviderConfig<S>): this {
     this.raw.config(
       schemaJson(def.schema),
-      adapt(async (cfg: z.infer<S>) => {
-        await def.configure(cfg);
-        return null;
-      }, def.schema),
+      async (err, input) => {
+        if (err) throw err;
+        await def.configure(reviveDraft<z.infer<S>>(def.schema, parseDraft(input)));
+        return "null";
+      },
       validateAdapter(def.validate, def.schema),
     );
     return this;
@@ -664,20 +715,38 @@ export class Provider {
   /** Register a managed resource under `typeName`. */
   resource<S extends z.ZodObject<z.ZodRawShape>>(typeName: string, def: Resource<S>): this {
     type M = z.infer<S>;
+    const rules: OutputRules = { computed: def.computed, writeOnly: def.writeOnly };
+    const stored: OutputRules = { ...rules, stored: true };
+    const quotients = transformFields(def.schema);
+    // Terraform compares a result with what it sent byte for byte, so a quotient
+    // field that is only respelled goes back as it came.
+    const keepSpelling = (given: M, result: M): M => {
+      const out = { ...result } as Record<string, unknown>;
+      for (const { name, schema } of quotients) {
+        const was = (given as Record<string, unknown>)[name];
+        if (sameQuotient(schema, was, out[name])) out[name] = was;
+      }
+      return out as M;
+    };
     // The object exists once the handler returns, even if its result is unusable.
-    const created = (result: M, op: string, ctx: ResourceCtx<unknown>): M => {
+    const created = (given: M, result: M, op: string, ctx: ResourceCtx<unknown>): M => {
       if (result) ctx.checkpoint(result);
-      return validateOut(def.schema, result, `resource ${typeName} ${op}`);
+      return keepSpelling(
+        given,
+        validateOut(def.schema, result, `resource ${typeName} ${op}`, rules),
+      );
     };
     const create = ctxAdapt<M, M>(def.schema, async (planned, ctx) =>
-      created(await def.create(planned, ctx), "create", ctx),
+      created(planned, await def.create(planned, ctx), "create", ctx),
     );
     const read = ctxAdapt<M, M | null>(def.schema, async (current, ctx) => {
       if (!def.read) return current;
       const refreshed = await def.read(current, ctx);
-      return refreshed === null
-        ? null
-        : validateOut(def.schema, refreshed, `resource ${typeName} read`);
+      if (refreshed === null) return null;
+      return keepSpelling(
+        current,
+        validateOut(def.schema, refreshed, `resource ${typeName} read`, stored),
+      );
     });
     const update = ctxAdapt<{ planned: unknown; prior: unknown }, M>(undefined, async (raw, ctx) => {
       if (!def.update) {
@@ -685,7 +754,7 @@ export class Provider {
       }
       const planned = reviveSets<M>(def.schema, raw.planned);
       const prior = reviveSets<M>(def.schema, raw.prior);
-      return created(await def.update(planned, prior, ctx), "update", ctx);
+      return created(planned, await def.update(planned, prior, ctx), "update", ctx);
     });
     const del = ctxAdapt<M, null>(def.schema, async (prior, ctx) => {
       if (def.delete) await def.delete(prior, ctx);
@@ -695,7 +764,12 @@ export class Provider {
       if (!def.import) {
         throw new Error(`resource "${typeName}" does not support import`);
       }
-      return validateOut(def.schema, await def.import(id, ctx), `resource ${typeName} import`);
+      return validateOut(
+        def.schema,
+        await def.import(id, ctx),
+        `resource ${typeName} import`,
+        stored,
+      );
     });
     const upgrade = ctxAdapt<{ fromVersion: number; priorState: unknown }, M>(
       undefined,
@@ -709,13 +783,13 @@ export class Provider {
           def.schema,
           await def.upgrade(raw.fromVersion, raw.priorState, ctx),
           `resource ${typeName} upgrade`,
+          stored,
         );
       },
     );
     // The plan hook: the author's `modifyPlan` plus **automatic** diff suppression
     // for quotient (`z.transform`) fields — keep the prior value when the new one
     // canonicalizes equal (the TS mirror of Rust's `Canon::harvest`).
-    const quotients = transformFields(def.schema);
     const modifyPlan: RawHandler = async (err, input) => {
       if (err) throw err;
       const { prior, proposed } = parseDraft(input) as {
@@ -739,13 +813,7 @@ export class Provider {
       // matches, even if the raw text differs (e.g. case, whitespace).
       if (prior && proposed) {
         for (const { name, schema } of quotients) {
-          const p = prior[name];
-          if (p === undefined || p === null) continue;
-          const cp = schema.safeParse(p);
-          const cq = schema.safeParse(proposed[name]);
-          if (cp.success && cq.success && JSON.stringify(cp.data) === JSON.stringify(cq.data)) {
-            keepPrior.push([name]);
-          }
+          if (sameQuotient(schema, prior[name], proposed[name])) keepPrior.push([name]);
         }
       }
       return JSON.stringify({ replace, unknown, keepPrior });
@@ -764,6 +832,7 @@ export class Provider {
           def.schema,
           await def.moveState(sourceTypeName, sourceState, ctx),
           `resource ${typeName} moveState`,
+          stored,
         );
       },
     );
@@ -908,7 +977,11 @@ export class Provider {
       const items = await def.list(query, ctx);
       return items.map((item, i) => ({
         displayName: item.displayName,
-        resource: validateOut(def.schema, item.resource, `list resource ${typeName}[${i}]`),
+        resource: validateOut(def.schema, item.resource, `list resource ${typeName}[${i}]`, {
+          stored: true,
+          computed: def.computed,
+          writeOnly: def.writeOnly,
+        }),
       }));
     });
     this.raw.listResource(

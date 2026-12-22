@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use facet::{Def, Facet, Partial, Peek, PrimitiveType, ScalarType, Shape, Type as FType, UserType};
-use terraform_value::{wrapper_of, Number, Value, Wrapper};
+use terraform_value::{wrapper_of, Value, Wrapper};
 
 /// A null constant for defaulting absent struct fields.
 const NULL: Value = Value::Null;
@@ -41,17 +41,13 @@ pub enum TypedErrorKind {
     Unknown(&'static str),
 
     /// The value is null but the Rust type has no null.
-    #[error("value is null, and `{0}` cannot represent that (use `Option<_>`)")]
+    #[error("value is null, and `{0}` cannot represent that (use `Option<_>`; for a field added after this state was written, migrate it with `SCHEMA_VERSION` and `upgrade`)")]
     Null(&'static str),
 
-    /// The number does not fit the integer type.
-    #[error("{value} does not fit in `{ty}`")]
-    OutOfRange {
-        /// The number, as written.
-        value: String,
-        /// The Rust integer type.
-        ty: &'static str,
-    },
+    /// The number does not fit the integer type. The number itself is left out: the
+    /// attribute may be sensitive, and diagnostics are not redacted.
+    #[error("number does not fit in `{0}`")]
+    OutOfRange(&'static str),
 
     /// The value has a different kind than the Rust type.
     #[error("value does not match the Rust type `{0}`")]
@@ -422,15 +418,7 @@ fn set_scalar<'f, const B: bool>(
                 let fits = $n.as_integral().and_then(|i| <$t>::try_from(i).ok());
                 return match fits {
                     Some(i) => partial.set(i).map_err(reflect),
-                    None => Err(TypedErrorKind::OutOfRange {
-                        value: match $n {
-                            Number::I64(i) => i.to_string(),
-                            Number::U64(u) => u.to_string(),
-                            Number::F64(f) => f.to_string(),
-                        },
-                        ty: shape.type_identifier,
-                    }
-                    .into()),
+                    None => Err(TypedErrorKind::OutOfRange(shape.type_identifier).into()),
                 };
             })*
         };
@@ -693,10 +681,7 @@ mod tests {
     fn integers_must_fit_their_field() {
         for bad in [Value::from(70_000i64), Value::from(-1i64), Value::from(1.5)] {
             let err = decode_err::<Narrow>("port", bad);
-            assert!(
-                matches!(err.kind, TypedErrorKind::OutOfRange { .. }),
-                "{err}"
-            );
+            assert!(matches!(err.kind, TypedErrorKind::OutOfRange(_)), "{err}");
         }
         let obj = BTreeMap::from([("port".to_string(), Value::from(65_535i64))]);
         let ok: Narrow = from_value(&Value::Object(obj)).unwrap();

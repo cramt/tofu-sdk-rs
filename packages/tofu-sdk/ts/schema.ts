@@ -407,6 +407,26 @@ export function transformFields(
     .map(([name, ft]) => ({ name, schema: ft }));
 }
 
+/** Whether two raw values of a quotient field are the same member of it. */
+export function sameQuotient(schema: z.ZodType, a: unknown, b: unknown): boolean {
+  if (!isKnown(a) || !isKnown(b)) return false;
+  const [x, y] = [schema.safeParse(a), schema.safeParse(b)];
+  return x.success && y.success && JSON.stringify(x.data) === JSON.stringify(y.data);
+}
+
+/** The dispositions along an issue's path, for judging a null in a result. */
+export function metaAt(schema: z.ZodType, path: PropertyKey[]): TfMeta[] {
+  const metas: TfMeta[] = [];
+  let cur: z.ZodType | undefined = schema;
+  for (const step of path) {
+    const d = zdef(peel(cur).core);
+    cur = d.type === "object" ? d.shape?.[String(step)] : (d.element ?? d.valueType);
+    if (!cur) break;
+    metas.push(peel(cur).meta);
+  }
+  return metas;
+}
+
 /** An attribute path: a sequence of attribute names and list/set indices. */
 export type Path = (string | number)[];
 
@@ -489,13 +509,15 @@ function objectCore(
 /**
  * Whether an object type (recursively) contains a field that needs
  * nested-attribute treatment: a disposition a flat cty object can't carry
- * (`computed`/`sensitive`/`writeOnly`), or an explicit `.meta({ nested: true })`.
+ * (`computed`/`sensitive`/`writeOnly`, a `.default(…)`), or an explicit
+ * `.meta({ nested: true })`.
  * `.meta({ nested: false })` opts a subtree out.
  */
 function needsNestedType(obj: z.ZodType): boolean {
   const shape = zdef(peel(obj).core).shape ?? {};
   return Object.values(shape).some((ft) => {
-    const { core, meta } = peel(ft);
+    const { core, defaultValue, meta } = peel(ft);
+    if (defaultValue !== undefined) return true;
     if (meta.computed === true || meta.sensitive === true || meta.writeOnly === true) return true;
     if (meta.nested === false) return false;
     const oc = objectCore(core, meta.set === true);
@@ -635,7 +657,7 @@ export function schemaJson(
       ...(nestedType ? { nestedType } : {}),
     });
   }
-  return JSON.stringify({ attributes, blocks });
+  return JSON.stringify({ attributes, blocks }, setReplacer);
 }
 
 // --- boundary marshaling (JS Set ⇄ JSON array) -------------------------------

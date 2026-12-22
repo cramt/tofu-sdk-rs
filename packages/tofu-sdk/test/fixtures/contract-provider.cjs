@@ -4,6 +4,12 @@ const { z } = require("zod");
 const { Provider, UNKNOWN, isKnown } = require("../../dist/index.js");
 
 new Provider()
+  .config({
+    schema: z.object({ region: z.string().optional() }),
+    async configure(config) {
+      if (config.region === UNKNOWN) throw new Error("region is unknown, not unset");
+    },
+  })
   // Fails after the remote object exists.
   .resource("contract_flaky", {
     schema: z.object({
@@ -18,6 +24,10 @@ new Provider()
       ctx.checkpoint({ ...planned, id });
       if (planned.mode === "throws") throw new Error("tagging failed");
       return { ...planned, id, tag: "tagged" };
+    },
+    // Echoes, as many do: must accept what a checkpoint left null.
+    async read(current) {
+      return { ...current };
     },
     async update(planned, _prior, ctx) {
       if (ctx.private !== "etag-1") throw new Error("private state was lost");
@@ -50,7 +60,8 @@ new Provider()
       id: z.string().meta({ computed: true }),
     }),
     async create(planned) {
-      return { ...planned, id: `id-${planned.host}` };
+      // Return the canonical form, as an API would.
+      return { host: planned.host.toLowerCase(), id: `id-${planned.host}` };
     },
   })
   // `.optional()` and `.default()` round-trip through a handler that returns its input.
@@ -58,6 +69,8 @@ new Provider()
     schema: z.object({
       region: z.string().default("eu"),
       note: z.string().optional(),
+      tags: z.set(z.string()).default(new Set(["a"])),
+      cfg: z.object({ port: z.number().default(80), host: z.string() }).optional(),
     }),
     async create(planned) {
       if ("note" in planned) throw new Error("an unset optional must be absent");
@@ -65,6 +78,16 @@ new Provider()
     },
     async update(planned) {
       return planned;
+    },
+  })
+  .resource("contract_secret", {
+    schema: z.object({ name: z.string(), password: z.string().meta({ writeOnly: true }) }),
+    async create(planned) {
+      if (planned.password !== "hunter2") throw new Error("create needs the password");
+      return planned;
+    },
+    async read(current) {
+      return { ...current };
     },
   })
   .serve();

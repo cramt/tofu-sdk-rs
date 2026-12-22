@@ -30,7 +30,9 @@ use tonic::{Request, Response, Status};
 
 use crate::builder::{BoxFuture, Kind, Provider};
 use crate::ctx::{with_ctx, Ctx, CtxOutputs};
-use crate::plan::{apply_defaults, apply_modifications, keep_prior, plan};
+use crate::plan::{
+    apply_modifications, keep_prior, mark_computed_unknown, plan, unfill_defaults, with_defaults,
+};
 use crate::resource::{Diag, Diagnostics, Severity};
 use crate::state_store::DynStateBackend;
 
@@ -420,10 +422,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         use tfplugin6::upgrade_resource_state::Response as Resp;
         let req = request.into_inner();
 
-        let (Some(ty), Some(current_version)) = (
-            self.provider
-                .resource_block(&req.type_name)
-                .map(Block::cty_type),
+        let (Some(block), Some(current_version)) = (
+            self.provider.resource_block(&req.type_name),
             self.provider.resource_version(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -431,6 +431,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 ..Default::default()
             }));
         };
+        let ty = block.cty_type();
 
         // Stored state arrives as cty JSON in `raw_state.json`.
         let raw = match req.raw_state.as_ref() {
@@ -497,7 +498,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         };
 
         match upgraded
-            .and_then(|v| encode_dynamic(&v.unknowns_to_null(), &ty).map_err(|e| e.to_string()))
+            .and_then(|v| encode_dynamic(&persistable(v, block), &ty).map_err(|e| e.to_string()))
         {
             Ok(dv) => Ok(Response::new(Resp {
                 upgraded_state: Some(dv),
@@ -590,7 +591,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 .run(
                     "modify_plan",
                     planned_private.clone(),
-                    handler.modify_plan(prior.clone(), plan.planned.clone()),
+                    handler
+                        .modify_plan(with_defaults(&prior, block.fields()), plan.planned.clone()),
                 )
                 .await;
             match outcome {
@@ -675,7 +677,11 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .run(
                 "read resource",
                 req.private.clone(),
-                crate::timeouts::bounded("read", limit, handler.read(current)),
+                crate::timeouts::bounded(
+                    "read",
+                    limit,
+                    handler.read(with_defaults(&current, block.fields())),
+                ),
             )
             .await;
         let mut new_value = match outcome {
@@ -689,6 +695,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 }))
             }
         };
+        unfill_defaults(&mut new_value, &current, block.fields());
         // Write-only inputs are never persisted: keep them null in refreshed
         // state even if a handler re-populated them.
         crate::write_only::strip(&mut new_value, block.fields());
@@ -768,6 +775,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             crate::write_only::merge_from_config(&mut planned, &config, block.fields());
         }
 
+        // State from before an attribute had its default still has to reach handlers.
+        let prior_model = with_defaults(&prior, block.fields());
         // null planned => destroy; null prior => create; otherwise update.
         let action = if planned.is_null() {
             "delete"
@@ -788,7 +797,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 "delete",
                 private_in,
                 crate::timeouts::bounded("delete", limit, async {
-                    handler.delete(prior.clone()).await.map(|()| Value::Null)
+                    handler.delete(prior_model).await.map(|()| Value::Null)
                 }),
             )
             .await
@@ -803,7 +812,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             self.run(
                 "update",
                 private_in,
-                crate::timeouts::bounded("update", limit, handler.update(planned, prior.clone())),
+                crate::timeouts::bounded("update", limit, handler.update(planned, prior_model)),
             )
             .await
         };
@@ -814,7 +823,10 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let (mut new_state, mut diags) = match outcome {
             Ok(value) => match value.first_unknown() {
                 None => (value, Vec::new()),
-                Some(path) => (value.unknowns_to_null(), vec![left_unknown(path)]),
+                Some(path) => {
+                    let known = outs.checkpoint.unwrap_or(Value::Null);
+                    (value.unknowns_from(&known), vec![left_unknown(path)])
+                }
             },
             Err(diags) => (outs.checkpoint.unwrap_or(prior), diags),
         };
@@ -941,7 +953,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         };
 
         let ty = block.cty_type();
-        let config = match decode_config(&req.config, block) {
+        let mut config = match decode_config(&req.config, block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -950,6 +962,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 }))
             }
         };
+
+        // What `open` must produce, spelled as in a planned resource.
+        mark_computed_unknown(&mut config, block.fields());
 
         // Open starts fresh — there is no prior private state.
         let (outcome, outs) = self
@@ -1050,10 +1065,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
         tracing::debug!(type_name = %req.type_name, id = %req.id, "ImportResourceState");
 
-        let (Some(ty), Some(handler)) = (
-            self.provider
-                .resource_block(&req.type_name)
-                .map(Block::cty_type),
+        let (Some(block), Some(handler)) = (
+            self.provider.resource_block(&req.type_name),
             self.provider.resource_handler(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -1061,6 +1074,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 ..Default::default()
             }));
         };
+        let ty = block.cty_type();
 
         // The provider produces the imported state from the ID; Terraform then
         // refreshes it with ReadResource.
@@ -1069,7 +1083,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .await;
         match outcome {
             // Computed fields the handler left unknown are filled by the refresh.
-            Ok(state) => match encode_dynamic(&state.clone().unknowns_to_null(), &ty) {
+            Ok(state) => match encode_dynamic(&persistable(state.clone(), block), &ty) {
                 Ok(dv) => {
                     let identity = self
                         .provider
@@ -1115,10 +1129,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             "MoveResourceState"
         );
 
-        let (Some(ty), Some(handler)) = (
-            self.provider
-                .resource_block(&req.target_type_name)
-                .map(Block::cty_type),
+        let (Some(block), Some(handler)) = (
+            self.provider.resource_block(&req.target_type_name),
             self.provider.resource_handler(&req.target_type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -1126,6 +1138,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 ..Default::default()
             }));
         };
+        let ty = block.cty_type();
 
         // The source state is the *source* resource's raw stored state as cty
         // JSON; its schema may be foreign, so decode it untyped (as upgrade does).
@@ -1168,7 +1181,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             )
             .await;
         match outcome {
-            Ok(target) => match encode_dynamic(&target.unknowns_to_null(), &ty) {
+            Ok(target) => match encode_dynamic(&persistable(target, block), &ty) {
                 Ok(dv) => Ok(Response::new(Resp {
                     target_state: Some(dv),
                     target_private: outs.private_out.unwrap_or(req.source_private),
@@ -1948,9 +1961,15 @@ fn decode_config(dv: &Option<tfplugin6::DynamicValue>, block: &Block) -> Result<
         Value::Null => Value::Object(Default::default()),
         config => config,
     };
-    let mut filled = config.clone();
-    apply_defaults(&mut filled, &config, block.fields());
-    Ok(filled)
+    Ok(with_defaults(&config, block.fields()))
+}
+
+/// A handler's state in the form Terraform stores: null for what has no value (yet)
+/// and for write-only inputs.
+fn persistable(state: Value, block: &Block) -> Value {
+    let mut state = state.unknowns_to_null();
+    crate::write_only::strip(&mut state, block.fields());
+    state
 }
 
 /// Encode a handler's result, which must not contain unknowns any more.

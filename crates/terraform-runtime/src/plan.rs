@@ -68,9 +68,6 @@ pub fn plan(prior: &Value, mut proposed: Value, config: &Value, fields: Fields<'
 }
 
 /// Fill in the declared default of every attribute `config` leaves unset.
-///
-/// Set elements cannot be paired with their config counterpart, so inside a set a
-/// default only fills a value that is null in `value` itself.
 pub fn apply_defaults(value: &mut Value, config: &Value, fields: Fields<'_>) {
     let Value::Object(object) = value else {
         return;
@@ -90,17 +87,110 @@ pub fn apply_defaults(value: &mut Value, config: &Value, fields: Fields<'_>) {
         let Some(nested) = object.get_mut(name) else {
             continue;
         };
-        if nesting == NestingMode::Set {
-            for element in elements_mut(nested) {
-                let own = element.clone();
-                apply_defaults(element, &own, child);
+        // A container that is itself a default has only its own contents to go by.
+        let own = nested.clone();
+        let config = match configured(name) {
+            Value::Null => &own,
+            config => config,
+        };
+        let pairs = match (nesting, nested, config) {
+            (NestingMode::Set, Value::Set(items), Value::Set(config)) => {
+                paired_with_config(items, config, child)
             }
-        } else {
-            for (element, config) in aligned_mut(nested, configured(name), nesting) {
-                apply_defaults(element, config, child);
+            (nesting, nested, config) => aligned_mut(nested, config, nesting),
+        };
+        for (element, config) in pairs {
+            apply_defaults(element, config, child);
+        }
+    }
+}
+
+/// [`apply_defaults`] to a value that is its own config: a config block, or stored
+/// state from before an attribute had its default.
+pub fn with_defaults(value: &Value, fields: Fields<'_>) -> Value {
+    let mut filled = value.clone();
+    apply_defaults(&mut filled, value, fields);
+    filled
+}
+
+/// Undo what [`with_defaults`] filled into `stored` wherever a refresh returned it
+/// as is. A handler echoing its input says nothing about the remote object, so the
+/// next plan must still show the default being introduced.
+pub fn unfill_defaults(refreshed: &mut Value, stored: &Value, fields: Fields<'_>) {
+    let (Value::Object(object), Value::Object(stored)) = (refreshed, stored) else {
+        return;
+    };
+    let was = |name: &str| stored.get(name).unwrap_or(&Value::Null);
+    for attr in fields.attributes {
+        if attr.disposition.default_value().is_some()
+            && was(&attr.name).is_null()
+            && object.get(&attr.name) == attr.disposition.default_value()
+        {
+            object.insert(attr.name.clone(), Value::Null);
+        }
+    }
+    for (name, nesting, child) in fields.children() {
+        if let Some(nested) = object.get_mut(name) {
+            for (element, stored) in aligned_mut(nested, was(name), nesting) {
+                unfill_defaults(element, stored, child);
             }
         }
     }
+}
+
+/// Pair each proposed set element with the config element Terraform built it from:
+/// the one whose every *set* attribute it carries. (Core pairs prior and config
+/// elements by the same rule, to carry computed values over.)
+fn paired_with_config<'a>(
+    proposed: &'a mut [Value],
+    config: &'a [Value],
+    fields: Fields<'_>,
+) -> Vec<(&'a mut Value, &'a Value)> {
+    let mut rest: Vec<&Value> = config.iter().collect();
+    proposed
+        .iter_mut()
+        .filter_map(|p| {
+            let i = rest.iter().position(|c| carries(p, c, fields))?;
+            Some((p, rest.remove(i)))
+        })
+        .collect()
+}
+
+/// Whether `proposed` has every value `config` sets.
+fn carries(proposed: &Value, config: &Value, fields: Fields<'_>) -> bool {
+    let (Value::Object(p), Value::Object(c)) = (proposed, config) else {
+        return proposed == config;
+    };
+    let null = Value::Null;
+    let of = |o: &'_ std::collections::BTreeMap<String, Value>, name: &str| {
+        o.get(name).cloned().unwrap_or(Value::Null)
+    };
+    let leaves = fields
+        .attributes
+        .iter()
+        .filter(|a| a.nested_type.is_none())
+        .all(|a| {
+            let set = c.get(&a.name).unwrap_or(&null);
+            set.is_null() || p.get(&a.name) == Some(set)
+        });
+    leaves
+        && fields
+            .children()
+            .all(|(name, _, child)| match (of(p, name), of(c, name)) {
+                (_, Value::Null) => true,
+                (Value::List(p), Value::List(c)) => {
+                    p.len() == c.len() && p.iter().zip(&c).all(|(p, c)| carries(p, c, child))
+                }
+                (Value::Map(p), Value::Map(c)) => {
+                    p.len() == c.len()
+                        && c.iter()
+                            .all(|(k, c)| p.get(k).is_some_and(|p| carries(p, c, child)))
+                }
+                (Value::Set(mut p), Value::Set(c)) => {
+                    p.len() == c.len() && paired_with_config(&mut p, &c, child).len() == c.len()
+                }
+                (p, c) => carries(&p, &c, child),
+            })
 }
 
 /// Collect the paths of changed `force_new` attributes. A change inside a
@@ -172,7 +262,7 @@ fn force_new_part(value: &Value, fields: Fields<'_>) -> Value {
 }
 
 /// Mark every provider-filled attribute that has no value yet as unknown.
-fn mark_computed_unknown(value: &mut Value, fields: Fields<'_>) {
+pub fn mark_computed_unknown(value: &mut Value, fields: Fields<'_>) {
     let Value::Object(object) = value else {
         return;
     };
@@ -798,6 +888,70 @@ mod tests {
         );
         assert_eq!(p.planned, state(s("eu")));
         assert!(p.requires_replace.is_empty());
+    }
+
+    #[test]
+    fn a_default_inside_a_set_element_comes_back() {
+        let rule = Block {
+            attributes: vec![
+                AttributeSchema::new("port", Type::String, Disposition::REQUIRED),
+                AttributeSchema::new(
+                    "proto",
+                    Type::String,
+                    Disposition::Default(Value::String("tcp".into())),
+                ),
+                AttributeSchema::new("id", Type::String, Disposition::Computed),
+            ],
+            nested_blocks: Vec::new(),
+        };
+        let block = Block {
+            attributes: Vec::new(),
+            nested_blocks: vec![NestedBlock {
+                name: "rule".into(),
+                nesting: NestingMode::Set,
+                block: rule,
+                min_items: 0,
+                max_items: 0,
+            }],
+        };
+        let r = |port: &str, proto: Value, id: Value| {
+            obj(&[("port", s(port)), ("proto", proto), ("id", id)])
+        };
+        let rules = |items: Vec<Value>| obj(&[("rule", Value::Set(items))]);
+        let prior = rules(vec![r("80", s("udp"), s("r1")), r("81", s("udp"), s("r2"))]);
+        let config = rules(vec![
+            r("80", Value::Null, Value::Null),
+            r("81", s("udp"), Value::Null),
+        ]);
+        // Core carries `udp` over for both: it cannot know one line was removed.
+        let p = super::plan(&prior, prior.clone(), &config, block.fields());
+        assert_eq!(
+            p.planned,
+            rules(vec![r("80", s("tcp"), s("r1")), r("81", s("udp"), s("r2"))]),
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_echoes_a_filled_in_default_keeps_it_unset() {
+        let block = machine(NestingMode::List);
+        let state = |region: Value| {
+            obj(&[
+                ("name", s("a")),
+                ("size", s("big")),
+                ("region", region),
+                ("disk", Value::Null),
+            ])
+        };
+        let stored = state(Value::Null);
+        let filled = with_defaults(&stored, block.fields());
+        assert_eq!(filled, state(s("eu")), "handlers see a complete model");
+        let mut echoed = filled;
+        unfill_defaults(&mut echoed, &stored, block.fields());
+        assert_eq!(echoed, stored);
+        // A refresh that learned something else is believed.
+        let mut found = state(s("us"));
+        unfill_defaults(&mut found, &stored, block.fields());
+        assert_eq!(found, state(s("us")));
     }
 
     #[test]

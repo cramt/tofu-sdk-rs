@@ -275,6 +275,86 @@ pub fn keep_prior(prior: &Value, proposed: &mut Value, canon: &Canon) {
     }
 }
 
+/// Whether a model has a quotient anywhere inside, so [`keep_spelling`] has work.
+fn has_quotient(shape: &'static Shape) -> bool {
+    if shape.has_any_proxy() {
+        return true;
+    }
+    if let Some((_, inner)) = wrapper_of(shape) {
+        return has_quotient(inner);
+    }
+    match shape.def {
+        Def::Option(d) => has_quotient(d.t),
+        Def::List(d) => has_quotient(d.t),
+        Def::Slice(d) => has_quotient(d.t),
+        Def::Array(d) => has_quotient(d.t),
+        Def::Set(d) => has_quotient(d.t),
+        Def::Map(d) => has_quotient(d.v),
+        _ => match &shape.ty {
+            FType::User(UserType::Struct(st)) => st.fields.iter().any(|f| has_quotient(f.shape())),
+            _ => false,
+        },
+    }
+}
+
+/// Give `new` back the spelling of `given` wherever both are the same member of
+/// their quotient. Decoding into the model canonicalized what the user wrote, but
+/// Terraform compares a result with the plan byte for byte.
+///
+/// Equality is the model's own: two values are the same if they decode and encode to
+/// the same thing through `shape`.
+pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Value) {
+    if given.is_null() || given.is_unknown() || !has_quotient(shape) {
+        return;
+    }
+    let same = |given: &Value, new: &Value, shape| {
+        given.first_unknown().is_none()
+            && terraform_codec::canonicalize_through_shape(shape, given)
+                == terraform_codec::canonicalize_through_shape(shape, new)
+    };
+    if same(given, new, shape) {
+        *new = given.clone();
+        return;
+    }
+    if let Some((_, inner)) = wrapper_of(shape) {
+        return keep_spelling(inner, given, new);
+    }
+    match (shape.def, given, new) {
+        (Def::Option(d), given, new) => keep_spelling(d.t, given, new),
+        (Def::List(d), Value::List(given), Value::List(new)) => {
+            for (given, new) in given.iter().zip(new) {
+                keep_spelling(d.t, given, new);
+            }
+        }
+        (Def::Map(d), Value::Map(given), Value::Map(new)) => {
+            for (key, new) in new {
+                if let Some(given) = given.get(key) {
+                    keep_spelling(d.v, given, new);
+                }
+            }
+        }
+        (Def::Set(d), Value::Set(given), Value::Set(new)) => {
+            for new in new {
+                if let Some(given) = given.iter().find(|given| same(given, new, d.t)) {
+                    *new = given.clone();
+                }
+            }
+        }
+        (_, Value::Object(given), Value::Object(new)) => {
+            let FType::User(UserType::Struct(st)) = &shape.ty else {
+                return;
+            };
+            for field in st.fields {
+                let name = field.rename.unwrap_or(field.name);
+                if let (Some(given), Some(new)) = (given.get(name), new.get_mut(name)) {
+                    keep_spelling(field.shape(), given, new);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +387,37 @@ mod tests {
         fn try_from(id: &CiId) -> Result<Self, Self::Error> {
             Ok(id.0.clone())
         }
+    }
+
+    #[test]
+    fn results_keep_the_spelling_they_were_given() {
+        #[derive(facet::Facet)]
+        #[allow(dead_code)]
+        struct Rule {
+            host: CiId,
+            id: terraform_value::Computed<String>,
+        }
+        #[derive(facet::Facet)]
+        #[allow(dead_code)]
+        struct M {
+            alias: Option<CiId>,
+            hosts: Vec<CiId>,
+            rules: Vec<Rule>,
+        }
+        let s = |v: &str| Value::String(v.into());
+        let object = |alias: Value, hosts: [Value; 2], host: Value, id: Value| {
+            let rule = BTreeMap::from([("host".to_string(), host), ("id".to_string(), id)]);
+            Value::Object(BTreeMap::from([
+                ("alias".to_string(), alias),
+                ("hosts".to_string(), Value::List(hosts.to_vec())),
+                ("rules".to_string(), Value::List(vec![Value::Object(rule)])),
+            ]))
+        };
+        let given = object(s("ABC"), [s("X"), s("Y")], s("Host"), Value::Unknown);
+        // `hosts[1]` really changed; everything else is only respelled.
+        let mut new = object(s("abc"), [s("x"), s("z")], s("host"), s("r1"));
+        keep_spelling(M::SHAPE, &given, &mut new);
+        assert_eq!(new, object(s("ABC"), [s("X"), s("z")], s("Host"), s("r1")));
     }
 
     #[test]

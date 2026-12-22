@@ -59,6 +59,10 @@ test("a half-created object is tracked", () => {
       assert.match(out, error);
       assert.match(state(), /i-123/, `${mode} orphaned the object`);
       assert.match(state(), /tainted/);
+      // Refreshing the partial state must work, or it can never be replaced.
+      const next = apply(flaky("ok"));
+      assert.equal(next.status, 0, next.out);
+      assert.match(next.out, /1 added, 0 changed, 1 destroyed/);
     });
   }
 });
@@ -85,11 +89,41 @@ test("hooks can tell unknown from unset", () => {
 test("a semantically equal change to a forceNew quotient is a no-op", () => {
   inWorkspace(({ apply, run }) => {
     const host = (h) => `resource "contract_quotient" "a" {\n  host = "${h}"\n}\n`;
-    assert.equal(apply(host("example.com")).status, 0);
+    const first = apply(host("Example.com"));
+    assert.equal(first.status, 0, first.out);
     const same = run(host("Example.COM"), "plan", "-detailed-exitcode");
     assert.equal(same.status, 0, same.out);
     const other = run(host("example.org"), "plan", "-detailed-exitcode");
     assert.match(other.out, /must be replaced/);
+  });
+});
+
+test("a default inside a nested object reaches the planner", () => {
+  inWorkspace(({ apply, state }) => {
+    const r = apply(`resource "contract_defaults" "a" {\n  cfg = { host = "h" }\n}\n`);
+    assert.equal(r.status, 0, r.out);
+    assert.match(state(), /"port": 80/);
+  });
+});
+
+test("a required write-only attribute survives an echoing read", () => {
+  inWorkspace(({ apply, run, state }) => {
+    const config = `resource "contract_secret" "a" {\n  name = "a"\n  password = "hunter2"\n}\n`;
+    const r = apply(config);
+    assert.equal(r.status, 0, r.out);
+    assert.doesNotMatch(state(), /hunter2/);
+    const again = run(config, "plan", "-detailed-exitcode");
+    assert.equal(again.status, 0, again.out);
+  });
+});
+
+test("an unknown provider setting is not mistaken for unset", () => {
+  inWorkspace(({ run }) => {
+    const r = run(
+      `resource "terraform_data" "t" {\n  input = "x"\n}\nprovider "contract" {\n  region = terraform_data.t.output\n}\nresource "contract_draft" "a" {\n  name = "a"\n}\n`,
+      "plan",
+    );
+    assert.match(r.out, /region is unknown, not unset/);
   });
 });
 

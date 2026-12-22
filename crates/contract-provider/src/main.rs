@@ -2,14 +2,17 @@
 //! the runtime and Terraform core that a unit test can only assume. Each once
 //! failed against a real engine.
 
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use facet::Facet;
 use terraform_provider::terraform;
 use terraform_runtime::{
-    async_trait, serve, Computed, Ctx, Diag, Draft, Provider, Resource, ResourceCtx, ResourceError,
-    Timeouts,
+    async_trait, serve, Computed, Ctx, Diag, Draft, EphemeralFromResource, Provider, Resource,
+    ResourceCtx, ResourceError, TfValue, Timeouts,
 };
 
 /// A resource whose create and update run the same closure-like body.
@@ -227,20 +230,147 @@ impl Resource for FlakyResource {
     }
 }
 
+/// A field that gained a default after state was written, and defaults in a set.
+#[derive(Facet)]
+#[facet(terraform::resource("contract_evolved"))]
+struct Evolved {
+    name: String,
+    #[facet(terraform::default("eu"))]
+    region: String,
+    #[facet(terraform::block)]
+    rule: HashSet<Rule>,
+}
+
+#[derive(Facet, PartialEq, Eq, Hash)]
+struct Rule {
+    port: String,
+    #[facet(terraform::default("tcp"))]
+    proto: String,
+}
+resource!(EvolvedResource, Evolved, |m| {
+    m.name = m.name.trim().to_string();
+});
+
+/// Secrets: a sensitive number and a write-only input that import tries to return.
+#[derive(Facet)]
+#[facet(terraform::resource("contract_secret"))]
+struct Secret {
+    name: String,
+    tags: Option<Vec<String>>,
+    #[facet(terraform::sensitive)]
+    pin: Option<u16>,
+    #[facet(terraform::write_only)]
+    password: Option<String>,
+}
+
+struct SecretResource;
+
+#[async_trait]
+impl Resource for SecretResource {
+    type Model = Secret;
+
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Secret>,
+        planned: Secret,
+    ) -> Result<Secret, ResourceError> {
+        Ok(planned)
+    }
+
+    async fn import(&self, _ctx: &mut Ctx, id: String) -> Result<Secret, ResourceError> {
+        Ok(Secret {
+            name: id,
+            tags: None,
+            pin: None,
+            password: Some("hunter2".to_string()),
+        })
+    }
+
+    async fn validate(_ctx: &mut Ctx, config: Draft<Secret>) -> Vec<Diag> {
+        match config.get::<Vec<String>>("tags") {
+            TfValue::Known(tags) if tags.is_empty() => vec![Diag::error("tags are empty", "")],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Opened as an ephemeral, so nothing but its own cleanup can delete it. Appends
+/// what happens to the file named by `log`.
+#[derive(Facet)]
+#[facet(terraform::ephemeral("contract_temp"))]
+struct Temp {
+    mode: String,
+    log: String,
+    id: Computed<String>,
+    extra: Computed<Option<String>>,
+}
+
+struct TempResource;
+
+impl TempResource {
+    fn log(m: &Temp, what: &str) {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&m.log)
+            .unwrap();
+        writeln!(file, "{what}").unwrap();
+    }
+}
+
+#[async_trait]
+impl Resource for TempResource {
+    type Model = Temp;
+
+    async fn create(
+        &self,
+        ctx: &mut ResourceCtx<Temp>,
+        mut m: Temp,
+    ) -> Result<Temp, ResourceError> {
+        Self::log(&m, "create");
+        m.id = "t-1".to_string().into();
+        ctx.checkpoint(&m);
+        match m.mode.as_str() {
+            "error" => return Err("create failed".into()),
+            "panic" => panic!("create panicked"),
+            "forget" => {
+                m.id = Computed::Unknown;
+                m.extra = Computed::Known(None);
+                return Ok(m);
+            }
+            "forget optional" => return Ok(m),
+            _ => m.extra = Computed::Known(None),
+        }
+        Ok(m)
+    }
+
+    async fn delete(&self, _ctx: &mut Ctx, m: Temp) -> Result<(), ResourceError> {
+        Self::log(&m, &format!("delete {}", m.id.get()?));
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let provider = Provider::builder()
-        .configure(|_: NoConfig| async { Arc::new(()) })
+        .provider_config::<Config>()
+        .configure(|_: Config| async { Arc::new(()) })
         .resource(NullableResource)
         .resource(MachineResource)
         .resource(ForgetfulResource)
         .resource(QuotientResource)
         .resource_with(ValidatedResource)
         .resource(FlakyResource)
+        .resource(EvolvedResource)
+        .resource(SecretResource)
+        .ephemeral(EphemeralFromResource(TempResource))
         .build()
         .expect("provider definition is valid");
     serve(provider).await.expect("serve");
 }
 
 #[derive(Facet)]
-struct NoConfig {}
+struct Config {
+    #[allow(dead_code)]
+    region: Option<String>,
+}

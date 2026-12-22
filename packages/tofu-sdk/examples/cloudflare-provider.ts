@@ -146,7 +146,9 @@ new Provider()
     // `api_token` is optional in config; we fall back to CLOUDFLARE_API_TOKEN.
     schema: z.object({ api_token: z.string().optional() }),
     async configure(config) {
-      const apiToken = config.api_token ?? process.env.CLOUDFLARE_API_TOKEN;
+      const apiToken = isKnown(config.api_token)
+        ? config.api_token
+        : process.env.CLOUDFLARE_API_TOKEN;
       if (!apiToken) {
         throw new Error(
           "set `api_token` in the provider block or CLOUDFLARE_API_TOKEN in the env",

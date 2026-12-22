@@ -1256,6 +1256,12 @@ impl ProviderBuilder<()> {
     ///
     /// Call [`ProviderBuilder::provider_config`] as well to publish `C`'s schema;
     /// `configure` only wires the runtime behavior.
+    ///
+    /// During a plan the provider block may refer to resources that do not exist yet.
+    /// A plain or `Option` field then fails the plan at that attribute, rather than
+    /// configuring the provider as if it were unset. Make the field a
+    /// [`TfValue`](terraform_value::TfValue) to handle it.
+    ///
     /// The closure may be infallible (returning `Arc<M>`) or fallible (returning
     /// `Result<Arc<M>, E>` for any `E: Into<Diag>`, e.g. [`ConfigureError`]); a
     /// returned error becomes a configuration diagnostic and aborts configure.
