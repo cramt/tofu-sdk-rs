@@ -25,11 +25,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use facet::Facet;
-use terraform_codec::from_value;
 use terraform_value::Value;
 
+use crate::builder::BoxFuture;
 use crate::ctx::{current_ctx, Ctx};
-use crate::resource::{codec_diag, Diag, Diagnostics, Severity};
+use crate::draft::Draft;
+use crate::resource::{decode, Diag, Diagnostics, Severity};
 
 /// An error returned by an action's `plan`/`invoke`, surfaced to Terraform as an
 /// error diagnostic.
@@ -91,17 +92,18 @@ pub trait Action: Send + Sync + 'static {
     /// The Rust type modeling the action's configuration block.
     type Config: Facet<'static> + Send + Sync;
 
-    /// Validate the configuration, returning any diagnostics. Runs in
-    /// `ValidateActionConfig`; unset/unknown attributes arrive as their zero
-    /// value. Defaults to none.
-    async fn validate(&self, _ctx: &mut Ctx, _config: Self::Config) -> Vec<Diag> {
+    /// Validate the configuration, returning any diagnostics.
+    ///
+    /// Runs before the provider is configured, so there is no `self`, and values may
+    /// still be unknown (see [`Draft`]). Defaults to no diagnostics.
+    async fn validate(_ctx: &mut Ctx, _config: Draft<Self::Config>) -> Vec<Diag> {
         Vec::new()
     }
 
     /// A dry run during planning (`PlanAction`): inspect the config and return an
-    /// [`ActionError`] to fail the plan, or `Ok(())` to allow it. Defaults to a
-    /// no-op (the action always plans cleanly).
-    async fn plan(&self, _ctx: &mut Ctx, _config: Self::Config) -> Result<(), ActionError> {
+    /// [`ActionError`] to fail the plan, or `Ok(())` to allow it. Values may still
+    /// be unknown (see [`Draft`]). Defaults to a no-op.
+    async fn plan(&self, _ctx: &mut Ctx, _config: Draft<Self::Config>) -> Result<(), ActionError> {
         Ok(())
     }
 
@@ -135,20 +137,25 @@ impl<A: Action> ActionAdapter<A> {
     }
 }
 
+/// `A`'s validation, callable before any `A` exists.
+pub(crate) fn validate_action<A: Action>(config: Value) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => A::validate(&mut current_ctx(), draft).await,
+            Err(diags) => diags,
+        }
+    })
+}
+
 #[async_trait]
 impl<A: Action> DynAction for ActionAdapter<A> {
     async fn validate(&self, config: Value) -> Diagnostics {
-        let mut ctx = current_ctx();
-        match from_value::<A::Config>(&config) {
-            Ok(cfg) => self.inner.validate(&mut ctx, cfg).await,
-            Err(e) => codec_diag("decode action config for validation", e),
-        }
+        validate_action::<A>(config).await
     }
 
     async fn plan(&self, config: Value) -> Result<(), Diagnostics> {
         let mut ctx = current_ctx();
-        let cfg: A::Config =
-            from_value(&config).map_err(|e| codec_diag("decode action config", e))?;
+        let cfg = Draft::new("decode action config", config)?;
         self.inner
             .plan(&mut ctx, cfg)
             .await
@@ -158,8 +165,7 @@ impl<A: Action> DynAction for ActionAdapter<A> {
 
     async fn invoke(&self, config: Value) -> Result<(), Diagnostics> {
         let mut ctx = current_ctx();
-        let cfg: A::Config =
-            from_value(&config).map_err(|e| codec_diag("decode action config", e))?;
+        let cfg: A::Config = decode("decode action config", &config)?;
         self.inner
             .invoke(&mut ctx, cfg)
             .await

@@ -12,6 +12,7 @@ mod action;
 mod builder;
 mod ctx;
 mod data_source;
+mod draft;
 mod ephemeral;
 mod function;
 pub mod handshake;
@@ -34,8 +35,9 @@ pub use builder::{
     BuildError, ConfigureError, DynConfigure, DynValidateConfig, IntoConfigured, Provider,
     ProviderBuilder,
 };
-pub use ctx::Ctx;
+pub use ctx::{Ctx, ResourceCtx};
 pub use data_source::{DataSource, DataSourceError, DataSourceList};
+pub use draft::Draft;
 pub use ephemeral::{Ephemeral, EphemeralError, EphemeralFromResource};
 pub use function::{Function, FunctionError, VariadicFunction};
 pub use list::{ListError, ListItem, ListResource};
@@ -67,3 +69,6 @@ pub use tokio_util::sync::CancellationToken;
 /// Re-export of `async_trait` so authors can `#[terraform_runtime::async_trait]`
 /// their `impl Resource`.
 pub use async_trait::async_trait;
+
+/// The model field types that carry Terraform value semantics.
+pub use terraform_value::{Computed, NotYetKnown, TfValue};

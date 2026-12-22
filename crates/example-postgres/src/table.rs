@@ -1,35 +1,38 @@
 //! `pg_table` — a table defined by repeatable `column { … }` blocks.
 //!
-//! Demonstrates two SDK features together: **nested blocks** (`column` is a
-//! `Vec<Column>` marked `#[facet(terraform::block)]`) and a **`modify_plan`
-//! rule** that forces replacement when the column set changes (this template
-//! recreates the table rather than emitting `ALTER TABLE`s — documented, and
-//! intentionally conservative about data).
+//! Demonstrates **nested blocks** (`column` is a `Vec<Column>` marked
+//! `#[facet(terraform::block)]`) with **`force_new` inside them**: any change to
+//! the columns recreates the table. This template does that rather than emitting
+//! `ALTER TABLE`s, so it is not careful with data.
 
 use std::sync::Arc;
 
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, Ctx, Diag, PlanModifications, Resource, ResourceError};
+use terraform_runtime::{
+    async_trait, Computed, Ctx, Diag, Draft, Resource, ResourceCtx, ResourceError,
+};
 
 use crate::config::Pg;
 use crate::sql::{quote_ident, res_err};
 
 /// A single `column { … }` block.
-#[derive(Facet, Clone, PartialEq)]
+#[derive(Facet)]
 pub struct Column {
     /// Column name.
+    #[facet(terraform::force_new)]
     pub name: String,
     /// SQL type expression, e.g. `text`, `integer`, `varchar(255)`. Interpolated
     /// into DDL verbatim (it is not an identifier), so it is validated against a
     /// conservative character allowlist.
+    #[facet(terraform::force_new)]
     pub data_type: String,
     /// Whether the column accepts NULL. Optional; `true` when omitted.
+    #[facet(terraform::force_new)]
     pub nullable: Option<bool>,
 }
 
-/// A table. `name` and `schema` force replacement; the `column` blocks force
-/// replacement via [`modify_plan`](Resource::modify_plan) when they change.
+/// A table. Every change replaces it.
 #[derive(Facet)]
 #[facet(terraform::resource("pg_table"))]
 pub struct TableModel {
@@ -47,8 +50,7 @@ pub struct TableModel {
     pub column: Vec<Column>,
 
     /// The table's catalog OID. Computed.
-    #[facet(terraform::computed)]
-    pub oid: i64,
+    pub oid: Computed<i64>,
 }
 
 /// A column type is interpolated into DDL, so restrict it to characters that
@@ -97,10 +99,12 @@ pub struct TableResource {
 impl Resource for TableResource {
     type Model = TableModel;
 
-    async fn validate(&self, _ctx: &mut Ctx, config: TableModel) -> Vec<Diag> {
+    async fn validate(_ctx: &mut Ctx, config: Draft<TableModel>) -> Vec<Diag> {
         let mut diags = Vec::new();
-        // `column` arrives empty when unset or not yet known; only flag a
-        // genuinely empty literal list, which the schema also can't express.
+        // Judged once every column is known; Terraform validates again by then.
+        let Some(config) = config.complete() else {
+            return diags;
+        };
         if config.column.is_empty() {
             diags.push(Diag::error(
                 "table needs columns",
@@ -128,24 +132,9 @@ impl Resource for TableResource {
         diags
     }
 
-    async fn modify_plan(
-        &self,
-        _ctx: &mut Ctx,
-        prior: Option<TableModel>,
-        proposed: TableModel,
-    ) -> Result<PlanModifications, ResourceError> {
-        // Recreate (rather than ALTER) when the columns change.
-        if let Some(prior) = prior {
-            if prior.column != proposed.column {
-                return Ok(PlanModifications::new().require_replace("column"));
-            }
-        }
-        Ok(PlanModifications::new())
-    }
-
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<TableModel>,
         mut planned: TableModel,
     ) -> Result<TableModel, ResourceError> {
         let db = self.pg.get().await.map_err(|e| res_err("connect", e))?;
@@ -170,11 +159,14 @@ impl Resource for TableResource {
         ))
         .await
         .map_err(|e| res_err("failed to create table", e))?;
+        // It exists now, even if reading it back fails.
+        ctx.checkpoint(&planned);
 
         planned.oid = fetch_oid(&db, &schema, &planned.name)
             .await
             .map_err(|e| res_err("failed to read table oid", e))?
-            .ok_or_else(|| res_err("table disappeared", "not found after create"))?;
+            .ok_or_else(|| res_err("table disappeared", "not found after create"))?
+            .into();
         Ok(planned)
     }
 
@@ -190,7 +182,7 @@ impl Resource for TableResource {
             .map_err(|e| res_err("failed to read table", e))?
         {
             Some(oid) => {
-                current.oid = oid;
+                current.oid = oid.into();
                 Ok(Some(current))
             }
             None => Ok(None),

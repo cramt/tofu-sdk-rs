@@ -28,8 +28,8 @@ pub enum Number {
 
 impl Number {
     /// The exact integer value if this number is integral and fits an `i128`,
-    /// used to compare integers without going through a lossy `f64`.
-    fn as_integral(self) -> Option<i128> {
+    /// used to compare and convert integers without going through a lossy `f64`.
+    pub fn as_integral(self) -> Option<i128> {
         match self {
             Number::I64(i) => Some(i as i128),
             Number::U64(u) => Some(u as i128),
@@ -51,24 +51,6 @@ impl Number {
             Number::I64(i) => i as f64,
             Number::U64(u) => u as f64,
             Number::F64(f) => f,
-        }
-    }
-
-    /// Convert to `i64` (saturating for out-of-range floats, wrapping `u64`).
-    pub fn to_i64_lossy(self) -> i64 {
-        match self {
-            Number::I64(i) => i,
-            Number::U64(u) => u as i64,
-            Number::F64(f) => f as i64,
-        }
-    }
-
-    /// Convert to `u64` (saturating for out-of-range floats, wrapping `i64`).
-    pub fn to_u64_lossy(self) -> u64 {
-        match self {
-            Number::I64(i) => i as u64,
-            Number::U64(u) => u,
-            Number::F64(f) => f as u64,
         }
     }
 }
@@ -142,7 +124,10 @@ impl From<f64> for Value {
 ///
 /// `Null` and `Unknown` are distinct, mirroring Terraform's semantics (see
 /// [`crate::TfValue`]).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality is Terraform's: a [`Value::Set`] compares without regard to order, so
+/// callers never need their own "ignore the order" comparison.
+#[derive(Debug, Clone)]
 pub enum Value {
     /// The value is definitively absent.
     Null,
@@ -166,6 +151,31 @@ pub enum Value {
     Tuple(Vec<Value>),
 }
 
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Null, Value::Null) | (Value::Unknown, Value::Unknown) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => a == b,
+            (Value::Map(a), Value::Map(b)) | (Value::Object(a), Value::Object(b)) => a == b,
+            (Value::Set(a), Value::Set(b)) => {
+                // `Value` holds floats, so it is neither `Ord` nor `Hash`.
+                let mut rest: Vec<&Value> = b.iter().collect();
+                a.len() == b.len()
+                    && a.iter().all(|x| {
+                        rest.iter()
+                            .position(|y| x == *y)
+                            .map(|i| rest.swap_remove(i))
+                            .is_some()
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Value {
     /// Returns `true` if this node is [`Value::Null`].
     pub fn is_null(&self) -> bool {
@@ -175,6 +185,46 @@ impl Value {
     /// Returns `true` if this node is [`Value::Unknown`].
     pub fn is_unknown(&self) -> bool {
         matches!(self, Value::Unknown)
+    }
+
+    /// The path (names, indices, keys) of the first unknown in the tree.
+    pub fn first_unknown(&self) -> Option<Vec<String>> {
+        let within = |step: String, v: &Value| {
+            v.first_unknown().map(|mut path| {
+                path.insert(0, step);
+                path
+            })
+        };
+        match self {
+            Value::Unknown => Some(Vec::new()),
+            Value::List(items) | Value::Set(items) | Value::Tuple(items) => items
+                .iter()
+                .enumerate()
+                .find_map(|(i, v)| within(i.to_string(), v)),
+            Value::Map(entries) | Value::Object(entries) => {
+                entries.iter().find_map(|(k, v)| within(k.clone(), v))
+            }
+            _ => None,
+        }
+    }
+
+    /// Replace every unknown with null, the way state spells "no value yet".
+    pub fn unknowns_to_null(self) -> Value {
+        let all = |items: Vec<Value>| items.into_iter().map(Value::unknowns_to_null).collect();
+        let entries = |m: BTreeMap<String, Value>| {
+            m.into_iter()
+                .map(|(k, v)| (k, v.unknowns_to_null()))
+                .collect()
+        };
+        match self {
+            Value::Unknown => Value::Null,
+            Value::List(items) => Value::List(all(items)),
+            Value::Set(items) => Value::Set(all(items)),
+            Value::Tuple(items) => Value::Tuple(all(items)),
+            Value::Map(m) => Value::Map(entries(m)),
+            Value::Object(m) => Value::Object(entries(m)),
+            other => other,
+        }
     }
 
     /// Best-effort inference of a concrete [`Type`] from this value.
@@ -232,6 +282,18 @@ mod tests {
         assert_ne!(Value::Null, Value::Unknown);
         assert!(Value::Null.is_null());
         assert!(Value::Unknown.is_unknown());
+    }
+
+    #[test]
+    fn set_equality_ignores_order_but_not_multiplicity() {
+        let set =
+            |items: &[&str]| Value::Set(items.iter().map(|s| Value::String((*s).into())).collect());
+        assert_eq!(set(&["a", "b"]), set(&["b", "a"]));
+        assert_ne!(set(&["a", "a"]), set(&["a", "b"]));
+        assert_ne!(set(&["a"]), set(&["a", "b"]));
+        let list =
+            |a: &str, b: &str| Value::List(vec![Value::String(a.into()), Value::String(b.into())]);
+        assert_ne!(list("a", "b"), list("b", "a"), "lists stay ordered");
     }
 
     #[test]

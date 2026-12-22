@@ -51,12 +51,12 @@
 //     sensitive = true
 //   }
 //
-// In a real package you would `import { Provider } from "@tofu-sdk/core"`; in-repo
+// In a real package you would `import { Provider, isKnown } from "@tofu-sdk/core"`; in-repo
 // we import the TypeScript source directly so the example type-checks against it.
 import Cloudflare from "cloudflare";
 import { z } from "zod";
 
-import { Provider, type Diagnostic } from "../ts/index";
+import { isKnown, Provider, type Diagnostic } from "../ts/index";
 
 // --- the model -------------------------------------------------------------
 
@@ -204,7 +204,7 @@ new Provider()
     // Reject obviously-broken config before planning.
     validate(config) {
       const diagnostics: Diagnostic[] = [];
-      if (config.policy && config.policy.length === 0) {
+      if (isKnown(config.policy) && config.policy.length === 0) {
         diagnostics.push({
           severity: "error",
           summary: "an API token needs at least one policy",

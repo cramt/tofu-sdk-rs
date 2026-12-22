@@ -3,11 +3,11 @@
 use facet::{Def, Facet, Field, PrimitiveType, Shape, Type as FType, UserType};
 use terraform_attrs::Attr as TfAttr;
 use terraform_ir::{
-    ActionSchema, AttributeSchema, Block, DataSourceSchema, EphemeralSchema, FunctionSignature,
-    IdentityAttribute, IdentitySchema, ListResourceSchema, NestedBlock, NestingMode, Parameter,
-    ResourceSchema, StateStoreSchema,
+    ActionSchema, AttributeSchema, Block, DataSourceSchema, Disposition, EphemeralSchema,
+    FunctionSignature, IdentityAttribute, IdentitySchema, ListResourceSchema, NestedBlock,
+    NestingMode, Parameter, ResourceSchema, StateStoreSchema,
 };
-use terraform_value::{Number, ObjectAttr, Type, Value};
+use terraform_value::{wrapper_of, Number, ObjectAttr, Type, Value, Wrapper};
 
 /// The facet namespace string for our extension attributes.
 const NS: &str = "terraform";
@@ -34,16 +34,25 @@ pub enum ReflectError {
         /// The key type's identifier.
         key_type: &'static str,
     },
-    /// A `#[facet(terraform::search_key(...))]` did not specify exactly one of
-    /// `exclusive` or `shared`.
-    InvalidSearchKey {
+    /// The field's type and markers contradict each other.
+    InvalidField {
         /// The offending field's name.
         field: String,
+        /// What is wrong and how to fix it.
+        reason: &'static str,
     },
-    /// A field is marked both `write_only` and `computed`, which Terraform
-    /// rejects — a write-only value is an input the provider never computes.
-    WriteOnlyComputed {
+    /// A `#[facet(terraform::default("…"))]` literal does not parse as the
+    /// attribute's type.
+    InvalidDefault {
         /// The offending field's name.
+        field: String,
+        /// The literal as written.
+        literal: String,
+    },
+    /// A data source `Query` field has no counterpart of the same type in the
+    /// `Model`, so the looked-up state could not echo it.
+    QueryNotInModel {
+        /// The query field's name.
         field: String,
     },
     /// A list resource's model declared no `#[facet(terraform::identity)]` fields.
@@ -67,14 +76,16 @@ impl core::fmt::Display for ReflectError {
                 f,
                 "field `{field}` is a map with non-string key type `{key_type}`"
             ),
-            ReflectError::InvalidSearchKey { field } => write!(
+            ReflectError::InvalidField { field, reason } => {
+                write!(f, "field `{field}`: {reason}")
+            }
+            ReflectError::InvalidDefault { field, literal } => write!(
                 f,
-                "field `{field}` must use exactly one of \
-                 `search_key(exclusive)` or `search_key(shared)`"
+                "field `{field}`: default `{literal}` is not a valid value for its type"
             ),
-            ReflectError::WriteOnlyComputed { field } => write!(
+            ReflectError::QueryNotInModel { field } => write!(
                 f,
-                "field `{field}` cannot be both `write_only` and `computed`"
+                "query field `{field}` has no field of the same name and type in the model"
             ),
             ReflectError::ListResourceWithoutIdentity { name } => write!(
                 f,
@@ -90,6 +101,20 @@ impl std::error::Error for ReflectError {}
 /// Reflect a Rust type into a [`Block`].
 pub fn reflect_block<T: Facet<'static>>() -> Result<Block, ReflectError> {
     block_from_shape(T::SHAPE)
+}
+
+/// Reflect a configuration-only type (provider, state store, action, list query)
+/// into a [`Block`]. There is no provider-produced state here, so a `Computed`
+/// field has no meaning and is rejected.
+pub fn reflect_config_block<T: Facet<'static>>() -> Result<Block, ReflectError> {
+    let block = reflect_block::<T>()?;
+    match block.fields().find(&|a| a.disposition.is_provider_filled()) {
+        Some(attr) => Err(ReflectError::InvalidField {
+            field: attr.name.clone(),
+            reason: "`Computed<_>` is meaningless in a configuration block",
+        }),
+        None => Ok(block),
+    }
 }
 
 /// Reflect a Rust type into a named [`ResourceSchema`].
@@ -201,66 +226,11 @@ fn to_snake_case(ident: &str) -> String {
     out
 }
 
-/// Cardinality of a data source search key.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SearchKind {
-    /// A unique key — a lookup yields at most one object (singular data source).
-    Exclusive,
-    /// A generic key — a lookup may yield many objects (plural data source).
-    Shared,
-}
-
-/// Read a field's `#[facet(terraform::search_key(...))]` cardinality, if any.
-/// Errors if the payload sets neither or both of `exclusive`/`shared`.
-fn search_kind(field: &'static Field) -> Result<Option<SearchKind>, ReflectError> {
-    let Some(attr) = field.get_attr(Some(NS), "search_key") else {
-        return Ok(None);
-    };
-    let invalid = || ReflectError::InvalidSearchKey {
-        field: field.name.to_string(),
-    };
-    let Some(TfAttr::SearchKey(sk)) = attr.get_as::<TfAttr>() else {
-        return Err(invalid());
-    };
-    match (sk.exclusive, sk.shared) {
-        (true, false) => Ok(Some(SearchKind::Exclusive)),
-        (false, true) => Ok(Some(SearchKind::Shared)),
-        _ => Err(invalid()),
-    }
-}
-
-/// Reflect a struct's fields into `(attribute, search-key cardinality)` pairs.
-fn model_attributes(
-    shape: &'static Shape,
-) -> Result<Vec<(AttributeSchema, Option<SearchKind>)>, ReflectError> {
-    let fields = struct_fields(shape)?;
-    let mut out = Vec::with_capacity(fields.len());
-    for field in fields {
-        out.push((attribute_from_field(field)?, search_kind(field)?));
-    }
-    Ok(out)
-}
-
-/// Project a model attribute into a read-only (computed) output: the disposition
-/// a non-key field takes in any data source.
+/// Project a model attribute into a read-only output, the role of every model
+/// field that is not a query input.
 fn as_computed(mut attr: AttributeSchema) -> AttributeSchema {
-    attr.required = false;
-    attr.optional = false;
-    attr.computed = true;
+    attr.disposition = Disposition::Computed;
     attr.force_new = false;
-    // Write-only is a managed-resource-only disposition; a data-source output is
-    // a plain computed value.
-    attr.write_only = false;
-    attr
-}
-
-/// Project a model attribute into a settable lookup input.
-fn as_input(mut attr: AttributeSchema, required: bool) -> AttributeSchema {
-    attr.required = required;
-    attr.optional = !required;
-    attr.computed = false;
-    attr.force_new = false;
-    attr.write_only = false;
     attr
 }
 
@@ -291,26 +261,53 @@ fn computed_block(block: Block) -> Block {
     }
 }
 
-/// Reflect a Rust type into a **singular** [`DataSourceSchema`]: the
-/// `search_key(exclusive)` fields become required lookup inputs and every other
-/// field becomes a computed output. The data source resolves to a single object.
-pub fn reflect_data_source<T: Facet<'static>>(
+/// Reflect a **singular** [`DataSourceSchema`]: `Query`'s fields are the inputs
+/// (required, optional or defaulted, as their types say) and every other field of
+/// `Model` is a computed output.
+pub fn reflect_data_source<Query, Model>(
     name: impl Into<String>,
-) -> Result<DataSourceSchema, ReflectError> {
-    let mut attributes = Vec::new();
-    let mut nested_blocks = Vec::new();
-    for field in struct_fields(T::SHAPE)? {
-        if field.has_attr(Some(NS), "block") {
-            // A `block` field stays a nested block (read-only), consistent with
-            // the resource — rather than collapsing into an object attribute.
-            nested_blocks.push(as_computed_block(nested_block_from_field(field)?));
-        } else {
-            let attr = attribute_from_field(field)?;
-            attributes.push(match search_kind(field)? {
-                Some(SearchKind::Exclusive) => as_input(attr, true),
-                _ => as_computed(attr),
-            });
-        }
+) -> Result<DataSourceSchema, ReflectError>
+where
+    Query: Facet<'static>,
+    Model: Facet<'static>,
+{
+    let mut query = reflect_config_block::<Query>()?;
+    let model = reflect_block::<Model>()?;
+
+    let mut attributes = Vec::with_capacity(model.attributes.len());
+    for attr in model.attributes {
+        let input = query
+            .attributes
+            .iter()
+            .position(|q| q.name == attr.name && q.ty == attr.ty);
+        attributes.push(match input {
+            Some(i) => {
+                let mut input = query.attributes.remove(i);
+                input.description = input.description.or(attr.description);
+                input
+            }
+            None => as_computed(attr),
+        });
+    }
+    let mut nested_blocks = Vec::with_capacity(model.nested_blocks.len());
+    for block in model.nested_blocks {
+        let input = query
+            .nested_blocks
+            .iter()
+            .position(|q| q.name == block.name && q.nesting == block.nesting);
+        nested_blocks.push(match input {
+            Some(i) => query.nested_blocks.remove(i),
+            None => as_computed_block(block),
+        });
+    }
+
+    let unmatched = (query.attributes.iter().map(|a| &a.name))
+        .chain(query.nested_blocks.iter().map(|b| &b.name))
+        .next();
+    if let Some(field) = unmatched {
+        return Err(ReflectError::QueryNotInModel {
+            field: field.clone(),
+        });
     }
     Ok(DataSourceSchema {
         name: name.into(),
@@ -324,8 +321,7 @@ pub fn reflect_data_source<T: Facet<'static>>(
 /// Reflect a Rust type into an [`EphemeralSchema`]. Unlike a data source, an
 /// ephemeral resource has no search-key projection: its block is the model's
 /// attributes as declared — plain fields are settable config inputs, and
-/// `#[facet(terraform::computed)]` fields are the result the `open` handler
-/// fills. (`force_new` is meaningless here and simply never emitted, as for any
+/// `Computed<_>` fields are the result the `open` handler fills. (`force_new` is meaningless here and simply never emitted, as for any
 /// block.)
 pub fn reflect_ephemeral<T: Facet<'static>>(
     name: impl Into<String>,
@@ -347,7 +343,7 @@ pub fn reflect_state_store<T: Facet<'static>>(
 ) -> Result<StateStoreSchema, ReflectError> {
     Ok(StateStoreSchema {
         name: name.into(),
-        block: reflect_block::<T>()?,
+        block: reflect_config_block::<T>()?,
     })
 }
 
@@ -360,7 +356,7 @@ pub fn reflect_action<T: Facet<'static>>(
 ) -> Result<ActionSchema, ReflectError> {
     Ok(ActionSchema {
         name: name.into(),
-        block: reflect_block::<T>()?,
+        block: reflect_config_block::<T>()?,
     })
 }
 
@@ -382,20 +378,10 @@ where
         .ok_or_else(|| ReflectError::ListResourceWithoutIdentity { name: name.clone() })?;
     Ok(ListResourceSchema {
         name,
-        config: reflect_block::<Config>()?,
+        config: reflect_config_block::<Config>()?,
         identity,
         object_type: reflect_block::<Model>()?.cty_type(),
     })
-}
-
-/// A reflected **plural** data source: its schema plus the names of the
-/// `search_key(shared)` fields that act as lookup inputs (the runtime needs
-/// these to project the wrapper back onto the model).
-pub struct PluralDataSource {
-    /// The reflected schema (shared-key inputs plus a computed `results` list).
-    pub schema: DataSourceSchema,
-    /// The `search_key(shared)` field names, in declaration order.
-    pub shared_keys: Vec<String>,
 }
 
 /// Reflect a provider-defined function's signature from a parameter struct `P`
@@ -438,7 +424,7 @@ where
     let variadic = Parameter {
         name: "varargs".to_string(),
         ty: map_type(V::SHAPE, "varargs")?,
-        allow_null: matches!(V::SHAPE.def, Def::Option(_)) || tfvalue_inner(V::SHAPE).is_some(),
+        allow_null: is_nullable(V::SHAPE),
         allow_unknown: false,
         description: String::new(),
     };
@@ -456,7 +442,7 @@ where
 fn parameter_from_field(field: &'static Field) -> Result<Parameter, ReflectError> {
     let name = field.rename.unwrap_or(field.name).to_string();
     let shape = field.shape();
-    let allow_null = matches!(shape.def, Def::Option(_)) || tfvalue_inner(shape).is_some();
+    let allow_null = is_nullable(shape);
     let ty = map_type(shape, &name)?;
     Ok(Parameter {
         name,
@@ -469,54 +455,37 @@ fn parameter_from_field(field: &'static Field) -> Result<Parameter, ReflectError
     })
 }
 
-/// Reflect a Rust type into a **plural** data source: the `search_key(shared)`
-/// fields become optional lookup inputs and the result is a computed `results`
-/// list whose elements are objects of the full model. The data source resolves
-/// to any number of objects.
+/// Reflect a **plural** data source: `Query`'s fields are the inputs and the
+/// result is a computed `results` list whose elements are objects of the full
+/// `Model`. `Query` need not overlap `Model`; the filters are their own type.
 ///
-/// Unlike the singular projection, a `block` field here renders as an *object
-/// attribute* inside the `results` element rather than a nested block — a
-/// repeated HCL block can't be an element of a computed `list(object(...))`, so
-/// the structure is carried as typed data instead.
-pub fn reflect_data_source_list<T: Facet<'static>>(
+/// A `block` field of the model renders as an *object attribute* inside a result:
+/// a repeated HCL block can't be an element of a computed `list(object(...))`.
+pub fn reflect_data_source_list<Query, Model>(
     name: impl Into<String>,
-) -> Result<PluralDataSource, ReflectError> {
-    let attributes = model_attributes(T::SHAPE)?;
-
-    // Each model field is a computed output inside every `results` element.
-    let element = Type::Object(
-        attributes
-            .iter()
-            .map(|(attr, _)| ObjectAttr {
-                name: attr.name.clone(),
-                ty: attr.ty.clone(),
-                optional: true,
-            })
-            .collect(),
-    );
-
-    let mut block_attrs = Vec::new();
-    let mut shared_keys = Vec::new();
-    for (attr, kind) in &attributes {
-        if *kind == Some(SearchKind::Shared) {
-            shared_keys.push(attr.name.clone());
-            block_attrs.push(as_input(attr.clone(), false));
-        }
+) -> Result<DataSourceSchema, ReflectError>
+where
+    Query: Facet<'static>,
+    Model: Facet<'static>,
+{
+    let mut block = reflect_config_block::<Query>()?;
+    if block.attributes.iter().any(|a| a.name == "results") {
+        return Err(ReflectError::InvalidField {
+            field: "results".to_string(),
+            reason: "the name is taken by the plural data source's output list",
+        });
     }
-    block_attrs.push(AttributeSchema {
-        description: Some("Every object matching the search keys.".to_string()),
-        ..as_computed(AttributeSchema::new("results", Type::list(element)))
+    let mut element = reflect_block::<Model>()?.cty_type();
+    if let Type::Object(attrs) = &mut element {
+        attrs.iter_mut().for_each(|a| a.optional = true);
+    }
+    block.attributes.push(AttributeSchema {
+        description: Some("Every object matching the query.".to_string()),
+        ..AttributeSchema::new("results", Type::list(element), Disposition::Computed)
     });
-
-    Ok(PluralDataSource {
-        schema: DataSourceSchema {
-            name: name.into(),
-            block: Block {
-                attributes: block_attrs,
-                nested_blocks: Vec::new(),
-            },
-        },
-        shared_keys,
+    Ok(DataSourceSchema {
+        name: name.into(),
+        block,
     })
 }
 
@@ -611,73 +580,66 @@ fn struct_fields(shape: &'static Shape) -> Result<&'static [Field], ReflectError
     }
 }
 
-/// The inner type `T` of a `TfValue<T>` shape, or `None` for any other type.
-/// `TfValue<T>` is the known/unknown/null wrapper from `terraform-value`; for
-/// schema purposes it behaves exactly like its inner `T`, but (like `Option`)
-/// makes the attribute nullable.
-fn tfvalue_inner(shape: &'static Shape) -> Option<&'static Shape> {
-    if shape.type_identifier != "TfValue" {
-        return None;
-    }
-    let FType::User(UserType::Enum(en)) = &shape.ty else {
-        return None;
-    };
-    let known = en.variants.iter().find(|v| v.name == "Known")?;
-    Some(known.data.fields.first()?.shape())
+/// Whether a type has a null: `Option<T>` or `TfValue<T>`.
+fn is_nullable(shape: &'static Shape) -> bool {
+    matches!(shape.def, Def::Option(_)) || matches!(wrapper_of(shape), Some((Wrapper::TfValue, _)))
 }
 
 /// Lower a single struct field into an [`AttributeSchema`].
 fn attribute_from_field(field: &'static Field) -> Result<AttributeSchema, ReflectError> {
     let name = field.rename.unwrap_or(field.name).to_string();
     let shape = field.shape();
-    // `Option<T>` and `TfValue<T>` are both nullable wrappers for inference.
-    let is_option = matches!(shape.def, Def::Option(_)) || tfvalue_inner(shape).is_some();
     let ty = map_type(shape, &name)?;
-
-    // Explicit `#[facet(terraform::...)]` flags. There is no `required` flag:
-    // required is always *derived*, never declared.
-    let mut optional = field.has_attr(Some(NS), "optional");
-    let computed = field.has_attr(Some(NS), "computed");
-    let force_new = field.has_attr(Some(NS), "force_new");
-    let sensitive = field.is_sensitive() || field.has_attr(Some(NS), "sensitive");
-    let write_only = field.has_attr(Some(NS), "write_only");
-
-    // A write-only value is an apply-time input the provider never computes;
-    // Terraform rejects the combination outright.
-    if write_only && computed {
-        return Err(ReflectError::WriteOnlyComputed { field: name });
-    }
-
-    // Derive `required`: a field that is neither optional nor computed is
-    // required — unless it is a nullable wrapper (`Option<T>`/`TfValue<T>`),
-    // which is inferred optional instead.
-    let mut required = false;
-    if !optional && !computed {
-        if is_option {
-            optional = true;
-        } else {
-            required = true;
-        }
-    }
-
-    let default = field_default(field, &ty);
-    let deprecated = field_deprecated(field);
-
+    let disposition = disposition(field, &name, &ty)?;
     Ok(AttributeSchema {
-        name,
-        ty,
         description: description(field),
-        required,
-        optional,
-        computed,
-        sensitive,
-        write_only,
-        force_new,
-        deprecated,
-        default,
+        sensitive: field.is_sensitive() || field.has_attr(Some(NS), "sensitive"),
+        force_new: field.has_attr(Some(NS), "force_new"),
+        deprecated: field_deprecated(field),
         // The facet frontend models structured data as flat `cty` objects or
         // nested blocks; nested attributes are a dynamic-seam (TS) concept today.
-        nested_type: None,
+        ..AttributeSchema::new(name, ty, disposition)
+    })
+}
+
+/// Read a field's [`Disposition`] off its type, with markers only for what a type
+/// cannot say.
+fn disposition(field: &'static Field, name: &str, ty: &Type) -> Result<Disposition, ReflectError> {
+    let shape = field.shape();
+    let invalid = |reason| {
+        Err(ReflectError::InvalidField {
+            field: name.to_string(),
+            reason,
+        })
+    };
+    let computed = matches!(wrapper_of(shape), Some((Wrapper::Computed, _)));
+    let optional = field.has_attr(Some(NS), "optional");
+    let write_only = field.has_attr(Some(NS), "write_only");
+    let default = field_default(field, name, ty)?;
+
+    if write_only {
+        if computed || default.is_some() {
+            return invalid(
+                "a write-only value comes from the caller, so it can't be computed or defaulted",
+            );
+        }
+        // State always holds null for it, including the `prior` handlers receive.
+        if !is_nullable(shape) {
+            return invalid("a write-only value is null in state, so its type must be `Option<_>`");
+        }
+        return Ok(Disposition::Optional { write_only: true });
+    }
+    if let Some(value) = default {
+        return Ok(Disposition::Default(value));
+    }
+    Ok(match (computed, optional) {
+        (true, true) => Disposition::OptionalComputed,
+        (true, false) => Disposition::Computed,
+        (false, _) if is_nullable(shape) => Disposition::OPTIONAL,
+        (false, false) => Disposition::REQUIRED,
+        (false, true) => {
+            return invalid("an optional attribute can be null, so its type must be `Option<_>`, `TfValue<_>` or `Computed<_>`")
+        }
     })
 }
 
@@ -692,20 +654,30 @@ fn field_deprecated(field: &'static Field) -> Option<String> {
     }
 }
 
-/// Read a field's `#[facet(terraform::default("…")]` and parse the literal
-/// against the attribute's `cty` type: a number for [`Type::Number`], `true`/
-/// `false` for [`Type::Bool`], otherwise the string verbatim. An unparseable
-/// numeric/bool literal yields no default (the schema still builds).
-fn field_default(field: &'static Field, ty: &Type) -> Option<Value> {
-    let attr = field.get_attr(Some(NS), "default")?;
-    let TfAttr::Default(Some(literal)) = attr.get_as::<TfAttr>()? else {
-        return None;
+/// Read a field's `#[facet(terraform::default("…"))]` and parse the literal
+/// against the attribute's `cty` type.
+fn field_default(
+    field: &'static Field,
+    name: &str,
+    ty: &Type,
+) -> Result<Option<Value>, ReflectError> {
+    let Some(attr) = field.get_attr(Some(NS), "default") else {
+        return Ok(None);
     };
-    match ty {
+    let literal = match attr.get_as::<TfAttr>() {
+        Some(TfAttr::Default(Some(literal))) => *literal,
+        _ => "",
+    };
+    let value = match ty {
+        Type::String => Some(Value::String(literal.to_string())),
         Type::Number => literal.parse::<Number>().ok().map(Value::Number),
         Type::Bool => literal.parse::<bool>().ok().map(Value::Bool),
-        _ => Some(Value::String(literal.to_string())),
-    }
+        _ => None,
+    };
+    value.map(Some).ok_or_else(|| ReflectError::InvalidDefault {
+        field: name.to_string(),
+        literal: literal.to_string(),
+    })
 }
 
 /// Join a field's doc-comment lines into an optional description.
@@ -731,9 +703,8 @@ fn description(field: &Field) -> Option<String> {
 ///
 /// `field_path` is used only to produce useful error messages.
 fn map_type(shape: &'static Shape, field_path: &str) -> Result<Type, ReflectError> {
-    // `TfValue<T>` maps to its inner `T`'s cty type (the wrapper only carries the
-    // known/unknown/null distinction, which is value-level, not type-level).
-    if let Some(inner) = tfvalue_inner(shape) {
+    // `TfValue<T>`/`Computed<T>` say something about the value, not its type.
+    if let Some((_, inner)) = wrapper_of(shape) {
         return map_type(inner, field_path);
     }
 
@@ -786,13 +757,20 @@ fn object_type(fields: &'static [Field], field_path: &str) -> Result<Type, Refle
         let name = field.rename.unwrap_or(field.name);
         let path = format!("{field_path}.{name}");
         let shape = field.shape();
-        let optional = matches!(shape.def, Def::Option(_))
-            || tfvalue_inner(shape).is_some()
-            || field.has_attr(Some(NS), "optional");
+        // A `cty` object has no per-field behavior, so these would silently do
+        // nothing.
+        let ignored = matches!(wrapper_of(shape), Some((Wrapper::Computed, _)))
+            || field.attributes.iter().any(|a| a.ns == Some(NS));
+        if ignored {
+            return Err(ReflectError::InvalidField {
+                field: path,
+                reason: "`Computed<_>` and `terraform::` markers have no effect inside an object attribute; mark the enclosing field `#[facet(terraform::block)]`",
+            });
+        }
         attrs.push(ObjectAttr {
             name: name.to_string(),
             ty: map_type(shape, &path)?,
-            optional,
+            optional: is_nullable(shape),
         });
     }
     Ok(Type::Object(attrs))
@@ -812,6 +790,7 @@ mod tests {
     use facet::Facet;
     use std::collections::{HashMap, HashSet};
     use terraform_attrs as terraform;
+    use terraform_value::Computed;
 
     #[derive(Facet)]
     #[facet(terraform::resource)]
@@ -821,8 +800,7 @@ mod tests {
         #[facet(terraform::force_new)]
         name: String,
 
-        #[facet(terraform::computed)]
-        arn: String,
+        arn: Computed<String>,
 
         tags: HashMap<String, String>,
         versions: Vec<String>,
@@ -845,14 +823,12 @@ mod tests {
 
         let name = attr(&block, "name");
         assert_eq!(name.ty, Type::String);
-        assert!(name.required);
+        assert_eq!(name.disposition, Disposition::REQUIRED);
         assert!(name.force_new);
-        assert!(!name.computed);
         assert_eq!(name.description.as_deref(), Some("The name of the bucket."));
 
         let arn = attr(&block, "arn");
-        assert!(arn.computed);
-        assert!(!arn.required);
+        assert_eq!(arn.disposition, Disposition::Computed);
 
         assert_eq!(attr(&block, "tags").ty, Type::map(Type::String));
         assert_eq!(attr(&block, "versions").ty, Type::list(Type::String));
@@ -862,8 +838,7 @@ mod tests {
         // Option<i64> -> optional number.
         let retention = attr(&block, "retention_days");
         assert_eq!(retention.ty, Type::Number);
-        assert!(retention.optional);
-        assert!(!retention.required);
+        assert_eq!(retention.disposition, Disposition::OPTIONAL);
     }
 
     #[derive(Facet)]
@@ -886,12 +861,18 @@ mod tests {
     fn default_literal_parses_against_attribute_type() {
         let block = reflect_block::<WithDefaults>().expect("WithDefaults reflects");
         assert_eq!(
-            attr(&block, "region").default,
-            Some(Value::String("us-east-1".into()))
+            attr(&block, "region").disposition,
+            Disposition::Default(Value::String("us-east-1".into()))
         );
-        assert_eq!(attr(&block, "retries").default, Some(Value::from(3.0)));
-        assert_eq!(attr(&block, "enabled").default, Some(Value::Bool(true)));
-        assert_eq!(attr(&block, "name").default, None);
+        assert_eq!(
+            attr(&block, "retries").disposition,
+            Disposition::Default(Value::from(3.0))
+        );
+        assert_eq!(
+            attr(&block, "enabled").disposition,
+            Disposition::Default(Value::Bool(true))
+        );
+        assert_eq!(attr(&block, "name").disposition.default_value(), None);
     }
 
     #[derive(Facet)]
@@ -902,8 +883,7 @@ mod tests {
         // A `TfValue<T>` field reflects to T's cty type and is nullable
         // (optional), like an `Option`.
         token: terraform_value::TfValue<String>,
-        #[facet(terraform::computed)]
-        size: terraform_value::TfValue<i64>,
+        size: Computed<Option<i64>>,
     }
 
     #[test]
@@ -911,12 +891,15 @@ mod tests {
         let block = reflect_block::<WithTfValue>().expect("WithTfValue reflects");
         let token = attr(&block, "token");
         assert_eq!(token.ty, Type::String, "TfValue<String> -> string");
-        assert!(token.optional, "TfValue field is nullable -> optional");
-        assert!(!token.required);
+        assert_eq!(
+            token.disposition,
+            Disposition::OPTIONAL,
+            "TfValue field is nullable -> optional"
+        );
 
         let size = attr(&block, "size");
         assert_eq!(size.ty, Type::Number, "TfValue<i64> -> number");
-        assert!(size.computed);
+        assert_eq!(size.disposition, Disposition::Computed);
     }
 
     // A string-backed quotient type: reflects through its `String` proxy (matching
@@ -954,13 +937,16 @@ mod tests {
         let block = reflect_block::<WithQuotient>().expect("WithQuotient reflects");
         let id = attr(&block, "id");
         assert_eq!(id.ty, Type::String, "opaque+proxy=String -> string");
-        assert!(id.required, "a bare quotient field is required");
+        assert_eq!(
+            id.disposition,
+            Disposition::REQUIRED,
+            "a bare quotient field is required"
+        );
 
         // `Option<Quotient>` still maps to the proxy type, and stays optional.
         let alias = attr(&block, "alias");
         assert_eq!(alias.ty, Type::String);
-        assert!(alias.optional);
-        assert!(!alias.required);
+        assert_eq!(alias.disposition, Disposition::OPTIONAL);
     }
 
     #[derive(Facet)]
@@ -1093,11 +1079,18 @@ mod tests {
         // The single block's element struct keeps its attribute dispositions.
         let meta = &nested(&block, "meta").block;
         assert_eq!(attr(meta, "author").ty, Type::String);
-        assert!(attr(meta, "author").required);
-        assert!(attr(meta, "note").optional, "Option field is optional");
+        assert_eq!(attr(meta, "author").disposition, Disposition::REQUIRED);
+        assert_eq!(
+            attr(meta, "note").disposition,
+            Disposition::OPTIONAL,
+            "Option field is optional"
+        );
 
         // The repeatable blocks carry the element struct's attribute.
-        assert!(attr(&nested(&block, "ingress").block, "port").required);
+        assert_eq!(
+            attr(&nested(&block, "ingress").block, "port").disposition,
+            Disposition::REQUIRED
+        );
     }
 
     #[derive(Facet)]
@@ -1127,10 +1120,10 @@ mod tests {
     fn blocks_nest_recursively() {
         let block = reflect_block::<Nested>().expect("Nested reflects");
         let l1 = &nested(&block, "level1").block;
-        assert!(attr(l1, "label").required);
+        assert_eq!(attr(l1, "label").disposition, Disposition::REQUIRED);
         let l2 = &nested(l1, "deep").block;
         assert_eq!(l2.nested_blocks.len(), 0);
-        assert!(attr(l2, "value").required);
+        assert_eq!(attr(l2, "value").disposition, Disposition::REQUIRED);
     }
 
     #[derive(Facet)]
@@ -1187,7 +1180,6 @@ mod tests {
     #[facet(terraform::data_source("aws_s3_bucket"))]
     #[allow(dead_code)]
     struct NamedDataSource {
-        #[facet(terraform::search_key(exclusive))]
         id: String,
     }
 
@@ -1212,33 +1204,45 @@ mod tests {
     #[facet(terraform::data_source)]
     #[allow(dead_code)]
     struct Server {
-        #[facet(terraform::search_key(shared))]
         name: String,
 
-        #[facet(terraform::computed)]
-        #[facet(terraform::search_key(exclusive))]
-        id: String,
+        id: Computed<String>,
 
-        #[facet(terraform::computed)]
-        status: String,
+        status: Computed<String>,
+    }
+
+    #[derive(Facet)]
+    #[allow(dead_code)]
+    struct ServerById {
+        id: String,
+    }
+
+    #[derive(Facet)]
+    #[allow(dead_code)]
+    struct ServerFilter {
+        name: Option<String>,
+        #[facet(terraform::default("10"))]
+        limit: i64,
     }
 
     #[test]
-    fn singular_projection_inputs_exclusive_key_computes_rest() {
-        let ds = reflect_data_source::<Server>("server").expect("Server reflects");
+    fn singular_projection_inputs_query_computes_rest() {
+        let ds = reflect_data_source::<ServerById, Server>("server").expect("Server reflects");
 
         let id = attr(&ds.block, "id");
-        assert!(
-            id.required && !id.computed,
+        assert_eq!(
+            id.disposition,
+            Disposition::REQUIRED,
             "exclusive key is a required input"
         );
 
         let name = attr(&ds.block, "name");
-        assert!(
-            name.computed && !name.required && !name.optional,
+        assert_eq!(
+            name.disposition,
+            Disposition::Computed,
             "a non-exclusive field is a computed output"
         );
-        assert!(attr(&ds.block, "status").computed);
+        assert_eq!(attr(&ds.block, "status").disposition, Disposition::Computed);
     }
 
     #[derive(Facet)]
@@ -1252,10 +1256,8 @@ mod tests {
     #[facet(terraform::data_source)]
     #[allow(dead_code)]
     struct Host {
-        #[facet(terraform::search_key(exclusive))]
         id: String,
-        #[facet(terraform::computed)]
-        name: String,
+        name: Computed<String>,
         // A nested block on the model: it must stay a nested block (read-only) in
         // the data source, not collapse into an object attribute.
         #[facet(terraform::block)]
@@ -1264,7 +1266,7 @@ mod tests {
 
     #[test]
     fn singular_projection_keeps_block_as_computed_nested_block() {
-        let ds = reflect_data_source::<Host>("host").expect("Host reflects");
+        let ds = reflect_data_source::<ServerById, Host>("host").expect("Host reflects");
 
         // `config` is not flattened into an attribute…
         assert!(
@@ -1279,8 +1281,14 @@ mod tests {
             config.min_items, 0,
             "an output block is not a required input"
         );
-        assert!(attr(&config.block, "region").computed);
-        assert!(attr(&config.block, "zone").computed);
+        assert_eq!(
+            attr(&config.block, "region").disposition,
+            Disposition::Computed
+        );
+        assert_eq!(
+            attr(&config.block, "zone").disposition,
+            Disposition::Computed
+        );
     }
 
     // --- functions ----------------------------------------------------------
@@ -1335,30 +1343,25 @@ mod tests {
     }
 
     #[test]
-    fn plural_projection_inputs_shared_key_wraps_results() {
-        let plural = reflect_data_source_list::<Server>("servers").expect("Server reflects");
-        assert_eq!(plural.shared_keys, vec!["name".to_string()]);
-
-        let name = attr(&plural.schema.block, "name");
-        assert!(
-            name.optional && !name.required && !name.computed,
+    fn plural_projection_inputs_query_wraps_results() {
+        let plural =
+            reflect_data_source_list::<ServerFilter, Server>("servers").expect("Server reflects");
+        let name = attr(&plural.block, "name");
+        assert_eq!(
+            name.disposition,
+            Disposition::OPTIONAL,
             "the shared key is an optional input"
         );
 
         // The exclusive-only key is not a plural input; it appears only inside
         // each result object.
         assert!(
-            plural
-                .schema
-                .block
-                .attributes
-                .iter()
-                .all(|a| a.name != "id"),
+            plural.block.attributes.iter().all(|a| a.name != "id"),
             "exclusive key should not be a top-level plural input"
         );
 
-        let results = attr(&plural.schema.block, "results");
-        assert!(results.computed);
+        let results = attr(&plural.block, "results");
+        assert_eq!(results.disposition, Disposition::Computed);
         match &results.ty {
             Type::List(element) => match element.as_ref() {
                 Type::Object(attrs) => {
@@ -1373,18 +1376,60 @@ mod tests {
         }
     }
 
-    #[derive(Facet)]
-    #[facet(terraform::data_source)]
-    #[allow(dead_code)]
-    struct BadKey {
-        #[facet(terraform::search_key(exclusive, shared))]
-        key: String,
+    #[test]
+    fn query_field_missing_from_the_model_errors() {
+        // `limit` filters a list, but a single object has nowhere to echo it.
+        let err = reflect_data_source::<ServerFilter, Server>("bad").unwrap_err();
+        assert!(matches!(err, ReflectError::QueryNotInModel { field } if field == "limit"));
+    }
+
+    // --- contradictions ------------------------------------------------------
+
+    /// Reflect a single-field struct and return the error.
+    macro_rules! rejects {
+        ($pat:pat, $($field:tt)*) => {{
+            #[derive(Facet)]
+            #[allow(dead_code)]
+            struct Bad { $($field)* }
+            let err = reflect_block::<Bad>().expect_err("must be rejected");
+            assert!(matches!(err, $pat), "{err}");
+        }};
     }
 
     #[test]
-    fn search_key_with_both_cardinalities_errors() {
-        let err = reflect_data_source::<BadKey>("bad").unwrap_err();
-        assert!(matches!(err, ReflectError::InvalidSearchKey { .. }));
+    fn contradictory_fields_are_rejected() {
+        #[derive(Facet)]
+        #[allow(dead_code)]
+        struct WithMarker {
+            #[facet(terraform::force_new)]
+            kind: String,
+        }
+        #[derive(Facet)]
+        #[allow(dead_code)]
+        struct WithComputed {
+            id: Computed<String>,
+        }
+        rejects!(ReflectError::InvalidField { .. }, #[facet(terraform::write_only)] f: Computed<Option<String>>);
+        rejects!(ReflectError::InvalidField { .. }, #[facet(terraform::write_only)] f: String);
+        rejects!(ReflectError::InvalidField { .. }, #[facet(terraform::optional)] f: String);
+        rejects!(ReflectError::InvalidDefault { .. }, #[facet(terraform::default("many"))] f: i64);
+        // Inside a plain object attribute these would silently do nothing.
+        rejects!(ReflectError::InvalidField { .. }, f: WithMarker);
+        rejects!(ReflectError::InvalidField { .. }, f: Vec<WithComputed>);
+    }
+
+    #[test]
+    fn config_blocks_reject_computed_fields() {
+        #[derive(Facet)]
+        #[allow(dead_code)]
+        struct Cfg {
+            id: Computed<String>,
+        }
+        assert!(reflect_block::<Cfg>().is_ok());
+        assert!(matches!(
+            reflect_config_block::<Cfg>(),
+            Err(ReflectError::InvalidField { .. })
+        ));
     }
 
     // --- ephemeral resources ------------------------------------------------
@@ -1396,9 +1441,8 @@ mod tests {
         role: String,
         #[facet(terraform::optional)]
         ttl_seconds: Option<i64>,
-        #[facet(terraform::computed)]
         #[facet(terraform::sensitive)]
-        token: String,
+        token: Computed<String>,
     }
 
     // --- write-only attributes ---------------------------------------------
@@ -1416,28 +1460,11 @@ mod tests {
     fn write_only_flag_is_reflected_as_optional_input() {
         let block = reflect_block::<WoModel>().expect("reflects");
         let password = attr(&block, "password");
-        assert!(password.write_only, "field is marked write-only");
-        assert!(
-            password.optional && !password.required && !password.computed,
+        assert_eq!(
+            password.disposition,
+            Disposition::Optional { write_only: true },
             "a write-only input is optional, never computed"
         );
-    }
-
-    #[derive(Facet)]
-    #[facet(terraform::resource)]
-    #[allow(dead_code)]
-    struct WoComputedModel {
-        name: String,
-        #[facet(terraform::write_only)]
-        #[facet(terraform::computed)]
-        bad: String,
-    }
-
-    #[test]
-    fn write_only_with_computed_is_rejected() {
-        let err =
-            reflect_block::<WoComputedModel>().expect_err("must reject write_only + computed");
-        assert!(matches!(err, ReflectError::WriteOnlyComputed { .. }));
     }
 
     #[derive(Facet)]
@@ -1456,9 +1483,8 @@ mod tests {
     #[allow(dead_code)]
     struct IdentityModel {
         name: String,
-        #[facet(terraform::computed)]
         #[facet(terraform::identity)]
-        arn: String,
+        arn: Computed<String>,
     }
 
     #[test]
@@ -1521,22 +1547,22 @@ mod tests {
         assert_eq!(eph.name, "aws_session_token");
 
         let role = attr(&eph.block, "role");
-        assert!(
-            role.required && !role.computed,
+        assert_eq!(
+            role.disposition,
+            Disposition::REQUIRED,
             "plain field is a required input"
         );
 
         let ttl = attr(&eph.block, "ttl_seconds");
-        assert!(
-            ttl.optional && !ttl.required,
+        assert_eq!(
+            ttl.disposition,
+            Disposition::OPTIONAL,
             "Option field is an optional input"
         );
 
         let token = attr(&eph.block, "token");
-        assert!(
-            token.computed && token.sensitive,
-            "computed sensitive result"
-        );
+        assert_eq!(token.disposition, Disposition::Computed);
+        assert!(token.sensitive);
     }
 
     #[derive(Facet)]
@@ -1554,13 +1580,15 @@ mod tests {
         assert_eq!(store.name, "s3");
 
         let bucket = attr(&store.block, "bucket");
-        assert!(
-            bucket.required && !bucket.computed,
+        assert_eq!(
+            bucket.disposition,
+            Disposition::REQUIRED,
             "plain field is a required config input"
         );
         let region = attr(&store.block, "region");
-        assert!(
-            region.optional && !region.required,
+        assert_eq!(
+            region.disposition,
+            Disposition::OPTIONAL,
             "Option field is an optional config input"
         );
     }

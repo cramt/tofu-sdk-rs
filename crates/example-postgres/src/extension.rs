@@ -9,7 +9,7 @@ use std::sync::Arc;
 use deadpool_postgres::Object;
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, Ctx, Resource, ResourceError};
+use terraform_runtime::{async_trait, Computed, Ctx, Resource, ResourceCtx, ResourceError};
 
 use crate::config::Pg;
 use crate::sql::{quote_ident, quote_literal, res_err};
@@ -32,12 +32,10 @@ pub struct ExtensionModel {
     pub version: Option<String>,
 
     /// The version actually installed, read from `pg_extension`. Computed.
-    #[facet(terraform::computed)]
-    pub installed_version: String,
+    pub installed_version: Computed<String>,
 
     /// The extension's catalog OID. Computed.
-    #[facet(terraform::computed)]
-    pub oid: i64,
+    pub oid: Computed<i64>,
 }
 
 /// Read `(oid, installed_version)` for an extension by name. `None` if absent.
@@ -67,8 +65,8 @@ impl ExtensionResource {
                     format!("{:?} not found after write", model.name),
                 )
             })?;
-        model.oid = oid;
-        model.installed_version = installed;
+        model.oid = oid.into();
+        model.installed_version = installed.into();
         Ok(())
     }
 }
@@ -79,7 +77,7 @@ impl Resource for ExtensionResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<ExtensionModel>,
         mut planned: ExtensionModel,
     ) -> Result<ExtensionModel, ResourceError> {
         let db = self.pg.get().await.map_err(|e| res_err("connect", e))?;
@@ -96,13 +94,15 @@ impl Resource for ExtensionResource {
         db.batch_execute(&sql)
             .await
             .map_err(|e| res_err("failed to create extension", e))?;
+        // It exists now, even if reading it back fails.
+        ctx.checkpoint(&planned);
         self.refresh(&db, &mut planned).await?;
         Ok(planned)
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<ExtensionModel>,
         mut planned: ExtensionModel,
         prior: ExtensionModel,
     ) -> Result<ExtensionModel, ResourceError> {
@@ -131,8 +131,8 @@ impl Resource for ExtensionResource {
             .map_err(|e| res_err("failed to read extension", e))?
         {
             Some((oid, installed)) => {
-                current.oid = oid;
-                current.installed_version = installed;
+                current.oid = oid.into();
+                current.installed_version = installed.into();
                 Ok(Some(current))
             }
             None => Ok(None),
@@ -160,8 +160,8 @@ impl Resource for ExtensionResource {
             name: id,
             schema: None,
             version: None,
-            installed_version: installed,
-            oid,
+            installed_version: installed.into(),
+            oid: oid.into(),
         })
     }
 }

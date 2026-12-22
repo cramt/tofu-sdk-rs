@@ -24,8 +24,8 @@ use std::time::{Duration, SystemTime};
 
 use terraform_codec::{decode_json, encode_json};
 use terraform_ir::{
-    AttributeSchema, Block, FunctionSignature, IdentityAttribute, IdentitySchema, NestedBlock,
-    NestedType, NestingMode, Parameter,
+    AttributeSchema, Block, Disposition, FunctionSignature, IdentityAttribute, IdentitySchema,
+    NestedBlock, NestedType, NestingMode, Parameter,
 };
 use terraform_runtime::{
     async_trait, current_ctx, serve as serve_provider, Diag, Diagnostics, DynAction, DynConfigure,
@@ -52,6 +52,33 @@ type Handler = ThreadsafeFunction<String, Promise<String>>;
 /// Serialize a dynamic [`Value`] to a JSON string for the JS boundary.
 fn value_to_json(value: &Value) -> std::result::Result<String, String> {
     facet_json::to_string(&encode_json(value)).map_err(|e| e.to_string())
+}
+
+/// The JSON a [`Value::Unknown`] crosses the boundary as, where the handler can be
+/// asked about one (`ts/index.ts` revives it to its `UNKNOWN` symbol).
+const UNKNOWN_KEY: &str = "$tofu:unknown";
+
+/// [`value_to_json`] for a draft: unknowns stay distinguishable from null.
+fn draft_to_json(value: &Value) -> std::result::Result<String, String> {
+    fn mark(value: &Value) -> Value {
+        let all = |items: &[Value]| items.iter().map(mark).collect();
+        match value {
+            Value::Unknown => Value::Object(
+                [(UNKNOWN_KEY.to_string(), Value::Bool(true))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::List(items) => Value::List(all(items)),
+            Value::Set(items) => Value::Set(all(items)),
+            Value::Tuple(items) => Value::Tuple(all(items)),
+            Value::Map(m) => Value::Map(m.iter().map(|(k, v)| (k.clone(), mark(v))).collect()),
+            Value::Object(m) => {
+                Value::Object(m.iter().map(|(k, v)| (k.clone(), mark(v))).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    value_to_json(&mark(value))
 }
 
 /// Parse a handler's JSON result back into a typed [`Value`] under `ty`.
@@ -178,22 +205,43 @@ fn attribute_from_value(attr: &facet_value::Value) -> std::result::Result<Attrib
         Some(nt) => Some(nested_type_from_value(nt, &name)?),
         None => None,
     };
+    let write_only = flag("writeOnly");
+    let default = ao
+        .get("default")
+        .map(|v| decode_json(v, &ty))
+        .transpose()
+        .map_err(|e| format!("attribute `{name}` has an invalid default: {e}"))?;
+    let disposition = match (flag("required"), flag("optional"), flag("computed")) {
+        (false, true, _) if !write_only && default.is_some() => {
+            default.map_or(Disposition::OPTIONAL, Disposition::Default)
+        }
+        (true, false, false) => Disposition::Required { write_only },
+        (false, true, false) => Disposition::Optional { write_only },
+        (false, false, true) if !write_only => Disposition::Computed,
+        (false, true, true) if !write_only => Disposition::OptionalComputed,
+        (_, _, true) if write_only => {
+            return Err(format!(
+                "attribute `{name}` is both writeOnly and computed: a write-only value \
+                 comes from the caller"
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "attribute `{name}` must be required, optional and/or computed"
+            ))
+        }
+    };
     Ok(AttributeSchema {
         name,
         ty,
+        disposition,
         description: ao
             .get("description")
             .and_then(|v| v.as_string())
             .map(|s| s.as_str().to_string()),
-        required: flag("required"),
-        optional: flag("optional"),
-        computed: flag("computed"),
         sensitive: flag("sensitive"),
-        write_only: flag("writeOnly"),
         force_new: flag("forceNew"),
         deprecated: flag("deprecated").then(String::new),
-        // The TS layer applies its own defaults; the Rust seam takes none.
-        default: None,
         nested_type,
     })
 }
@@ -451,11 +499,23 @@ async fn call_handler(
     promise.await.map_err(|e| handler_err(ctx, e))
 }
 
+/// [`call_handler`] for hooks that run before every value is known.
+async fn call_with_draft(
+    handler: &Handler,
+    input: &Value,
+    op: &str,
+) -> std::result::Result<String, Diagnostics> {
+    let json = draft_to_json(input).map_err(|e| handler_err(op, e))?;
+    call_json(handler, json, op).await
+}
+
 /// Invoke a JS handler with the ambient handler [`Ctx`] threaded across the
 /// boundary. The handler receives
 /// `{ "ctx": { "private": <string|null>, "cancelled": <bool> }, "value": <value> }`
 /// and returns `{ "value": <result>, "ctx"?: { "private"?: <string>,
-/// "warnings"?: [ … ] } }`. Incoming private state and cancellation come from the
+/// "warnings"?: [ … ], "state"?: <checkpoint> } }`, or the same with `"error"` in
+/// place of `"value"` when it threw, so what it recorded before failing is kept.
+/// `state_ty` types the checkpoint of a resource's create/update. Incoming private state and cancellation come from the
 /// ambient `Ctx`; the handler's new private state and success-path warnings are
 /// written back to it (the service reads them after the dispatch). The call is
 /// raced against cancellation so `StopProvider` aborts the dispatch promptly,
@@ -465,6 +525,7 @@ async fn call_with_ctx(
     handler: &Handler,
     value_json: String,
     op: &str,
+    state_ty: Option<&Type>,
 ) -> std::result::Result<String, Diagnostics> {
     let ctx = current_ctx();
     let private = ctx.private();
@@ -519,12 +580,22 @@ async fn call_with_ctx(
                 sink.warning(diag);
             }
         }
+        if let (Some(state), Some(ty)) = (ctx_obj.get("state"), state_ty) {
+            let json = facet_json::to_string(state).map_err(|e| handler_err(op, e))?;
+            match json_to_value(&json, ty) {
+                Ok(state) => sink.checkpoint_value(state),
+                Err(e) => sink.warn("could not record partial state", e),
+            }
+        }
         // Action `invoke` progress messages stream back as `InvokeAction` events.
         if let Some(ps) = ctx_obj.get("progress").and_then(|v| v.as_array()) {
             for msg in ps.iter().filter_map(|v| v.as_string()) {
                 sink.progress(msg.as_str().to_string());
             }
         }
+    }
+    if let Some(error) = obj.get("error").and_then(|v| v.as_string()) {
+        return Err(handler_err(op, error.as_str()));
     }
     let value = obj
         .get("value")
@@ -558,12 +629,18 @@ fn value_json(value: &Value, op: &str) -> std::result::Result<String, Diagnostic
 #[async_trait]
 impl DynResource for JsResource {
     async fn create(&self, planned: Value) -> std::result::Result<Value, Diagnostics> {
-        let out = call_with_ctx(&self.create, value_json(&planned, "create")?, "create").await?;
+        let out = call_with_ctx(
+            &self.create,
+            value_json(&planned, "create")?,
+            "create",
+            Some(&self.ty),
+        )
+        .await?;
         json_to_value(&out, &self.ty).map_err(|e| handler_err("create", e))
     }
 
     async fn read(&self, current: Value) -> std::result::Result<Option<Value>, Diagnostics> {
-        let out = call_with_ctx(&self.read, value_json(&current, "read")?, "read").await?;
+        let out = call_with_ctx(&self.read, value_json(&current, "read")?, "read", None).await?;
         // A JSON `null` result means the resource no longer exists.
         if out.trim() == "null" {
             return Ok(None);
@@ -587,12 +664,18 @@ impl DynResource for JsResource {
             .into_iter()
             .collect(),
         );
-        let out = call_with_ctx(&self.update, value_json(&input, "update")?, "update").await?;
+        let out = call_with_ctx(
+            &self.update,
+            value_json(&input, "update")?,
+            "update",
+            Some(&self.ty),
+        )
+        .await?;
         json_to_value(&out, &self.ty).map_err(|e| handler_err("update", e))
     }
 
     async fn delete(&self, prior: Value) -> std::result::Result<(), Diagnostics> {
-        call_with_ctx(&self.delete, value_json(&prior, "delete")?, "delete").await?;
+        call_with_ctx(&self.delete, value_json(&prior, "delete")?, "delete", None).await?;
         Ok(())
     }
 
@@ -600,7 +683,7 @@ impl DynResource for JsResource {
         // The import handler's payload is the raw ID string; wrap it as the ctx
         // envelope's `value` (a JSON string).
         let id_json = facet_json::to_string(&id).map_err(|e| handler_err("import", e))?;
-        let out = call_with_ctx(&self.import, id_json, "import").await?;
+        let out = call_with_ctx(&self.import, id_json, "import", None).await?;
         json_to_value(&out, &self.ty).map_err(|e| handler_err("import", e))
     }
 
@@ -619,12 +702,18 @@ impl DynResource for JsResource {
             .into_iter()
             .collect(),
         );
-        let out = call_with_ctx(&self.upgrade, value_json(&input, "upgrade")?, "upgrade").await?;
+        let out = call_with_ctx(
+            &self.upgrade,
+            value_json(&input, "upgrade")?,
+            "upgrade",
+            None,
+        )
+        .await?;
         json_to_value(&out, &self.ty).map_err(|e| handler_err("upgrade", e))
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "validate").await {
+        match call_with_draft(&self.validate, &config, "validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -645,7 +734,7 @@ impl DynResource for JsResource {
             .into_iter()
             .collect(),
         );
-        let out = call_handler(&self.modify_plan, &input, "modify_plan").await?;
+        let out = call_with_draft(&self.modify_plan, &input, "modify_plan").await?;
         parse_plan_modifications(&out).map_err(|e| handler_err("modify_plan", e))
     }
 
@@ -674,6 +763,7 @@ impl DynResource for JsResource {
             &self.move_state,
             value_json(&input, "move_state")?,
             "move_state",
+            None,
         )
         .await?;
         json_to_value(&out, &self.ty).map_err(|e| handler_err("move_state", e))
@@ -696,13 +786,14 @@ impl DynDataSource for JsDataSource {
             &self.read,
             value_json(&config, "data source read")?,
             "data source read",
+            None,
         )
         .await?;
         json_to_value(&out, &self.ty).map_err(|e| handler_err("data source read", e))
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "data source validate").await {
+        match call_with_draft(&self.validate, &config, "data source validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -801,7 +892,7 @@ impl DynEphemeral for JsEphemeral {
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "ephemeral validate").await {
+        match call_with_draft(&self.validate, &config, "ephemeral validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -831,7 +922,7 @@ struct JsValidateConfig {
 #[async_trait]
 impl DynValidateConfig for JsValidateConfig {
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "provider validate").await {
+        match call_with_draft(&self.validate, &config, "provider validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -885,7 +976,7 @@ impl DynListResource for JsListResource {
         // The service installs the ctx, so `list` rides the ctx envelope (warnings /
         // cancellation). The handler returns its items as the envelope `value`:
         // `[ { displayName, resource }, … ]`.
-        let out = call_with_ctx(&self.list, value_json(&config, "list")?, "list").await?;
+        let out = call_with_ctx(&self.list, value_json(&config, "list")?, "list", None).await?;
         let parsed: facet_value::Value =
             facet_json::from_slice(out.as_bytes()).map_err(|e| handler_err("list", e))?;
         let items = parsed
@@ -917,7 +1008,7 @@ impl DynListResource for JsListResource {
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "list validate").await {
+        match call_with_draft(&self.validate, &config, "list validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -961,7 +1052,7 @@ struct JsStateStore {
 #[async_trait]
 impl DynStateStore for JsStateStore {
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "state store validate").await {
+        match call_with_draft(&self.validate, &config, "state store validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -1094,7 +1185,7 @@ struct JsAction {
 #[async_trait]
 impl DynAction for JsAction {
     async fn validate(&self, config: Value) -> Diagnostics {
-        match call_handler(&self.validate, &config, "action validate").await {
+        match call_with_draft(&self.validate, &config, "action validate").await {
             Ok(out) => parse_diagnostics(&out),
             Err(diags) => diags,
         }
@@ -1102,7 +1193,7 @@ impl DynAction for JsAction {
 
     async fn plan(&self, config: Value) -> std::result::Result<(), Diagnostics> {
         // The plan handler returns a diagnostics array; any error fails the plan.
-        let out = call_handler(&self.plan, &config, "action plan").await?;
+        let out = call_with_draft(&self.plan, &config, "action plan").await?;
         let diags = parse_diagnostics(&out);
         if diags.iter().any(|d| d.severity == Severity::Error) {
             Err(diags)
@@ -1119,6 +1210,7 @@ impl DynAction for JsAction {
             &self.invoke,
             value_json(&config, "action invoke")?,
             "action invoke",
+            None,
         )
         .await?;
         Ok(())

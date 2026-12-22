@@ -13,7 +13,7 @@
 //!   [`modify_plan`] via `keep_prior`.
 //! - **`tags`** is a [`HashSet`] — order-insensitive by type, no dedup code.
 //! - **`settings {}`** is a computed nested block: the server echoes settings you
-//!   never set, and marking every inner field computed absorbs that instead of
+//!   never set, and making every inner field `Computed` absorbs that instead of
 //!   showing a spurious in-place update.
 
 use std::collections::HashSet;
@@ -22,7 +22,10 @@ use std::sync::Arc;
 
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, Ctx, Diag, PlanModifications, Resource, ResourceError};
+use terraform_runtime::{
+    async_trait, Computed, Ctx, Diag, Draft, PlanModifications, Resource, ResourceCtx,
+    ResourceError, TfValue,
+};
 
 use crate::client::{res_err, ApiRecord, Cf, RecordWrite};
 
@@ -66,21 +69,17 @@ impl TryFrom<&RecordName> for String {
 #[facet(terraform::resource("cloudflare_dns_record"))]
 pub struct DnsRecordModel {
     /// The Cloudflare record ID and the resource's identity.
-    #[facet(terraform::computed)]
     #[facet(terraform::identity)]
-    pub id: String,
+    pub id: Computed<String>,
 
     /// The zone this record lives in. Moving a record between zones is a replace.
     #[facet(terraform::force_new)]
     pub zone_id: String,
 
     /// Record name. Optional + computed so normalization suppression is legal;
-    /// presence is enforced in [`validate`](DnsRecordResource::validate). The
-    /// explicit `optional` marker is required: `Option<T>` + `computed` alone is
-    /// *computed-only*, and optionality only auto-infers for non-computed fields.
+    /// presence is enforced in [`validate`](DnsRecordResource::validate).
     #[facet(terraform::optional)]
-    #[facet(terraform::computed)]
-    pub name: Option<RecordName>,
+    pub name: Computed<Option<RecordName>>,
 
     /// Record type (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, …). Updated in place — the
     /// API's `PUT` changes type without a destroy/create, sidestepping the
@@ -91,22 +90,19 @@ pub struct DnsRecordModel {
     /// The record value. Optional + computed; type-dependent normalization is
     /// suppressed in [`modify_plan`](DnsRecordResource::modify_plan).
     #[facet(terraform::optional)]
-    #[facet(terraform::computed)]
-    pub content: Option<String>,
+    pub content: Computed<Option<String>>,
 
     /// TTL in seconds; `1` means automatic. Optional + computed (the server forces
     /// `1` for proxied records).
     #[facet(terraform::optional)]
-    #[facet(terraform::computed)]
-    pub ttl: Option<i64>,
+    pub ttl: Computed<Option<i64>>,
 
     /// Whether to proxy through Cloudflare (A/AAAA/CNAME only).
     pub proxied: Option<bool>,
 
     /// Priority (required for MX/SRV/URI; echoed back otherwise).
     #[facet(terraform::optional)]
-    #[facet(terraform::computed)]
-    pub priority: Option<i64>,
+    pub priority: Computed<Option<i64>>,
 
     /// Custom tags. A `HashSet` so order is irrelevant for free.
     pub tags: Option<HashSet<String>>,
@@ -119,22 +115,16 @@ pub struct DnsRecordModel {
     #[facet(terraform::block)]
     pub settings: Option<RecordSettings>,
 
-    #[facet(terraform::computed)]
-    pub proxiable: Option<bool>,
-    #[facet(terraform::computed)]
-    pub created_on: Option<String>,
-    #[facet(terraform::computed)]
-    pub modified_on: Option<String>,
+    pub proxiable: Computed<Option<bool>>,
+    pub created_on: Computed<Option<String>>,
+    pub modified_on: Computed<Option<String>>,
 }
 
 #[derive(Facet, Clone, PartialEq)]
 pub struct RecordSettings {
-    #[facet(terraform::computed)]
-    pub flatten_cname: Option<bool>,
-    #[facet(terraform::computed)]
-    pub ipv4_only: Option<bool>,
-    #[facet(terraform::computed)]
-    pub ipv6_only: Option<bool>,
+    pub flatten_cname: Computed<Option<bool>>,
+    pub ipv4_only: Computed<Option<bool>>,
+    pub ipv6_only: Computed<Option<bool>>,
 }
 
 /// Canonicalize `content` for a given record `type`. This is *context-dependent*
@@ -158,6 +148,11 @@ fn canon_content(rtype: &str, content: &str) -> String {
     }
 }
 
+/// A user-settable computed field, if it has a value.
+fn set<T>(field: &Computed<Option<T>>) -> Option<&T> {
+    field.known().and_then(Option::as_ref)
+}
+
 /// Build the API write body from the planned model.
 fn to_write(m: &DnsRecordModel) -> RecordWrite {
     let mut tags: Vec<String> = m
@@ -168,11 +163,13 @@ fn to_write(m: &DnsRecordModel) -> RecordWrite {
     tags.sort(); // deterministic wire output; Cloudflare treats tags unordered
     RecordWrite {
         r#type: m.r#type.clone(),
-        name: m.name.as_ref().map(|n| n.as_str().to_string()).unwrap_or_default(),
-        content: m.content.clone(),
-        ttl: m.ttl.unwrap_or(1),
+        name: set(&m.name)
+            .map(|n| n.as_str().to_string())
+            .unwrap_or_default(),
+        content: set(&m.content).cloned(),
+        ttl: set(&m.ttl).copied().unwrap_or(1),
         proxied: m.proxied,
-        priority: m.priority,
+        priority: set(&m.priority).copied(),
         comment: m.comment.clone(),
         tags,
     }
@@ -182,14 +179,14 @@ fn to_write(m: &DnsRecordModel) -> RecordWrite {
 /// drift and computed fields).
 fn from_api(zone_id: String, r: ApiRecord) -> DnsRecordModel {
     DnsRecordModel {
-        id: r.id,
+        id: r.id.into(),
         zone_id,
-        name: Some(RecordName::new(r.name)),
+        name: Some(RecordName::new(r.name)).into(),
         r#type: r.r#type,
-        content: r.content,
-        ttl: r.ttl,
+        content: r.content.into(),
+        ttl: r.ttl.into(),
         proxied: r.proxied,
-        priority: r.priority,
+        priority: r.priority.into(),
         tags: if r.tags.is_empty() {
             None
         } else {
@@ -197,13 +194,13 @@ fn from_api(zone_id: String, r: ApiRecord) -> DnsRecordModel {
         },
         comment: r.comment,
         settings: Some(RecordSettings {
-            flatten_cname: r.settings.flatten_cname,
-            ipv4_only: r.settings.ipv4_only,
-            ipv6_only: r.settings.ipv6_only,
+            flatten_cname: r.settings.flatten_cname.into(),
+            ipv4_only: r.settings.ipv4_only.into(),
+            ipv6_only: r.settings.ipv6_only.into(),
         }),
-        proxiable: r.proxiable,
-        created_on: r.created_on,
-        modified_on: r.modified_on,
+        proxiable: r.proxiable.into(),
+        created_on: r.created_on.into(),
+        modified_on: r.modified_on.into(),
     }
 }
 
@@ -216,27 +213,34 @@ pub struct DnsRecordResource {
 impl Resource for DnsRecordResource {
     type Model = DnsRecordModel;
 
-    async fn validate(&self, _ctx: &mut Ctx, config: DnsRecordModel) -> Vec<Diag> {
+    async fn validate(_ctx: &mut Ctx, config: Draft<DnsRecordModel>) -> Vec<Diag> {
         let mut diags = Vec::new();
-        let rtype = config.r#type.to_ascii_uppercase();
-
-        if config.name.as_ref().map(|n| n.as_str().is_empty()).unwrap_or(true) {
+        if config.get::<String>("name") == TfValue::Null {
             diags.push(Diag::error("record name is required", "`name` must be set").at(["name"]));
         }
-        if config.proxied == Some(true) && !matches!(rtype.as_str(), "A" | "AAAA" | "CNAME") {
+        // The remaining rules depend on the type.
+        let TfValue::Known(rtype) = config.get::<String>("type") else {
+            return diags;
+        };
+        let rtype = rtype.to_ascii_uppercase();
+        if config.get("proxied") == TfValue::Known(true)
+            && !matches!(rtype.as_str(), "A" | "AAAA" | "CNAME")
+        {
             diags.push(
                 Diag::error(
                     "proxied is only valid for A, AAAA and CNAME records",
-                    format!("a {} record cannot be proxied", config.r#type),
+                    format!("a {rtype} record cannot be proxied"),
                 )
                 .at(["proxied"]),
             );
         }
-        if matches!(rtype.as_str(), "MX" | "SRV" | "URI") && config.priority.is_none() {
+        if matches!(rtype.as_str(), "MX" | "SRV" | "URI")
+            && config.get::<i64>("priority") == TfValue::Null
+        {
             diags.push(
                 Diag::error(
                     "priority is required for this record type",
-                    format!("{} records require `priority`", config.r#type),
+                    format!("{rtype} records require `priority`"),
                 )
                 .at(["priority"]),
             );
@@ -246,10 +250,13 @@ impl Resource for DnsRecordResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<DnsRecordModel>,
         planned: DnsRecordModel,
     ) -> Result<DnsRecordModel, ResourceError> {
-        let rec = self.cf.create_record(&planned.zone_id, &to_write(&planned)).await?;
+        let rec = self
+            .cf
+            .create_record(&planned.zone_id, &to_write(&planned))
+            .await?;
         Ok(from_api(planned.zone_id, rec))
     }
 
@@ -258,7 +265,11 @@ impl Resource for DnsRecordResource {
         _ctx: &mut Ctx,
         current: DnsRecordModel,
     ) -> Result<Option<DnsRecordModel>, ResourceError> {
-        match self.cf.get_record(&current.zone_id, &current.id).await? {
+        match self
+            .cf
+            .get_record(&current.zone_id, current.id.get()?)
+            .await?
+        {
             Some(rec) => Ok(Some(from_api(current.zone_id, rec))),
             None => Ok(None),
         }
@@ -266,25 +277,24 @@ impl Resource for DnsRecordResource {
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<DnsRecordModel>,
         planned: DnsRecordModel,
         _prior: DnsRecordModel,
     ) -> Result<DnsRecordModel, ResourceError> {
         let rec = self
             .cf
-            .update_record(&planned.zone_id, &planned.id, &to_write(&planned))
+            .update_record(&planned.zone_id, planned.id.get()?, &to_write(&planned))
             .await?;
         Ok(from_api(planned.zone_id, rec))
     }
 
     async fn delete(&self, _ctx: &mut Ctx, prior: DnsRecordModel) -> Result<(), ResourceError> {
-        self.cf.delete_record(&prior.zone_id, &prior.id).await
+        self.cf.delete_record(&prior.zone_id, prior.id.get()?).await
     }
 
     async fn import(&self, _ctx: &mut Ctx, id: String) -> Result<DnsRecordModel, ResourceError> {
         let (zone_id, record_id) = id.split_once('/').ok_or_else(|| {
-            ResourceError::new("invalid import ID")
-                .with_detail("expected `<zone_id>/<record_id>`")
+            ResourceError::new("invalid import ID").with_detail("expected `<zone_id>/<record_id>`")
         })?;
         let rec = self
             .cf
@@ -301,14 +311,18 @@ impl Resource for DnsRecordResource {
         &self,
         _ctx: &mut Ctx,
         prior: Option<DnsRecordModel>,
-        proposed: DnsRecordModel,
+        proposed: Draft<DnsRecordModel>,
     ) -> Result<PlanModifications, ResourceError> {
         let mut mods = PlanModifications::new();
-        if let Some(prior) = prior {
-            if let (Some(pc), Some(prc)) = (proposed.content.as_deref(), prior.content.as_deref()) {
-                if canon_content(&proposed.r#type, pc) == canon_content(&prior.r#type, prc) {
-                    mods = mods.keep_prior("content");
-                }
+        if let (Some(prior), TfValue::Known(rtype), TfValue::Known(content)) = (
+            prior,
+            proposed.get::<String>("type"),
+            proposed.get::<String>("content"),
+        ) {
+            let same =
+                |old: &String| canon_content(&rtype, &content) == canon_content(&prior.r#type, old);
+            if set(&prior.content).is_some_and(same) {
+                mods = mods.keep_prior("content");
             }
         }
         Ok(mods)
@@ -325,7 +339,10 @@ mod tests {
         // Equality is on the representative.
         let a = RecordName::new("WWW.cramt.dk");
         let b = RecordName::new("www.cramt.dk.");
-        assert_eq!(<String>::try_from(&a).unwrap(), <String>::try_from(&b).unwrap());
+        assert_eq!(
+            <String>::try_from(&a).unwrap(),
+            <String>::try_from(&b).unwrap()
+        );
     }
 
     #[test]

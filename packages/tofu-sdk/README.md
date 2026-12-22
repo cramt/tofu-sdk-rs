@@ -45,6 +45,14 @@ so a bad key is a compile error), not in out-of-band arrays:
 
 `create` is required; `read` / `update` / `delete` default to sensible no-ops.
 
+`z.string()` is required and `.optional()` optional. `.default("x")` fills the value in
+whenever the config leaves it out, including when a line is removed later. An unset
+optional is absent from what your handler receives.
+
+**Values that aren't known yet.** `validate`, `modifyPlan` and an action's `plan` can
+run before a referenced resource exists. They receive a `Draft` of the model, where any
+field may be `null` (unset) or `UNKNOWN`; `isKnown(config.name)` narrows both away.
+
 The cty type is read **directly from the Zod type** (not via `z.toJSONSchema`),
 so the *type* carries the meaning — the SDK's design law that equality should
 fall out of a well-chosen type, not bespoke logic. **`z.set(T)` derives to a cty
@@ -134,7 +142,7 @@ provider-defined backend), **resource identity** (the `identity` disposition), a
 **actions** (`action` — an imperative operation that streams progress via
 `ctx.progress`), HCL nested **blocks**, and single-file packaging (the
 `@tofu-sdk/core/tsdown` preset). The core lifecycle is verified against real
-OpenTofu (`test/e2e.test.mjs`); the newer surfaces — list resources, state stores,
+OpenTofu (`test/e2e.test.mjs`, `test/contract.test.mjs`); the newer surfaces — list resources, state stores,
 identity, actions — against HashiCorp Terraform 1.15 (`test/e2e-tf.test.mjs`),
 which surfaces schemas OpenTofu 1.12 drops.
 
@@ -142,6 +150,11 @@ Resource and data-source handlers receive a **`ctx`** (final argument) — the T
 analog of Rust's `&mut Ctx`: `ctx.warn(...)` for success-path warnings,
 `ctx.private` / `ctx.setPrivate(...)` for per-resource private state, and
 `ctx.cancelled` / `ctx.signal` for cancellation. Ignore it if unused.
+
+In `create`/`update`, call **`ctx.checkpoint(state)`** as soon as the remote object
+exists. If a later step throws, Terraform then tracks the object (tainted, so replaced
+on the next apply) instead of forgetting it. A result that fails its own schema is kept
+the same way.
 
 Resources also get **`modifyPlan(prior, proposed)`** (Rust's `modify_plan`) —
 return attribute paths to `replace`, mark `unknown`, or `keepPrior` (reset to the

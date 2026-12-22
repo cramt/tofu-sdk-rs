@@ -1,23 +1,21 @@
 //! The planning engine.
 //!
-//! Terraform calls `PlanResourceChange` with the prior state and a *proposed new
-//! state* (config merged over prior). The provider turns that into a planned
-//! state and tells Terraform which attribute changes force the resource to be
-//! replaced rather than updated in place.
+//! Terraform calls `PlanResourceChange` with the prior state, the config, and a
+//! *proposed new state* (config merged over prior). The config is what tells "the
+//! user set this" apart from "this was carried over from prior state", so every
+//! decision about filling a value in is made against it:
 //!
-//! This implementation:
-//!
-//! - returns a null plan for a null proposal (a destroy);
-//! - emits a `requires_replace` path for every `force_new` attribute whose value
-//!   changed (only on update — a create never replaces);
-//! - marks computed attributes unknown when they are absent (null) in the
-//!   proposal, and marks *all* computed attributes unknown when the resource is
-//!   being replaced (it is effectively a fresh object) — recursing into nested
-//!   blocks so a computed attribute inside a block is handled too.
+//! - an attribute the config leaves unset takes its declared default, whatever
+//!   prior state says (removing a line from config goes back to the default);
+//! - a changed `force_new` attribute, at any depth, forces replacement (only on
+//!   update: a create never replaces);
+//! - a replacement plans a fresh object from config, so nothing the user wrote is
+//!   lost and nothing the provider computed for the old object survives;
+//! - computed attributes without a value become unknown only if the resource is
+//!   changing at all. A computed attribute can legitimately be null, and marking it
+//!   unknown on a no-op would make every plan show a diff.
 
-use std::collections::BTreeMap;
-
-use terraform_ir::{AttributeSchema, Block, NestedType, NestingMode};
+use terraform_ir::{Fields, NestingMode};
 use terraform_tfplugin6::tfplugin6::{
     attribute_path::{step::Selector, Step},
     AttributePath,
@@ -25,6 +23,7 @@ use terraform_tfplugin6::tfplugin6::{
 use terraform_value::Value;
 
 use crate::resource::{Path, PathStep, PlanModifications};
+use crate::write_only::{aligned_mut, elements_mut};
 
 /// The outcome of planning a single resource change.
 pub struct Plan {
@@ -34,8 +33,8 @@ pub struct Plan {
     pub requires_replace: Vec<AttributePath>,
 }
 
-/// Plan a resource change from `prior` to `proposed` under `block`.
-pub fn plan(prior: &Value, proposed: Value, block: &Block) -> Plan {
+/// Plan a resource change from `prior` to `proposed`, given the raw `config`.
+pub fn plan(prior: &Value, mut proposed: Value, config: &Value, fields: Fields<'_>) -> Plan {
     // A null proposal is a destroy: nothing to plan, nothing to replace.
     if proposed.is_null() {
         return Plan {
@@ -44,173 +43,171 @@ pub fn plan(prior: &Value, proposed: Value, block: &Block) -> Plan {
         };
     }
 
-    let requires_replace = requires_replace(prior, &proposed, block);
-    let replacing = !requires_replace.is_empty();
-    let mut planned = mark_computed_unknown(proposed, block, replacing);
+    apply_defaults(&mut proposed, config, fields);
+    crate::write_only::strip(&mut proposed, fields);
 
-    // Write-only inputs are never persisted: the planned state nulls them out
-    // (their real value reaches a handler only through the apply-time config).
-    crate::write_only::strip(&mut planned, block);
+    let mut replace = Vec::new();
+    if !prior.is_null() {
+        replaced_paths(prior, &proposed, fields, &Path::root(), &mut replace);
+    }
+
+    let mut planned = proposed;
+    if !replace.is_empty() {
+        planned = config.clone();
+        apply_defaults(&mut planned, config, fields);
+        crate::write_only::strip(&mut planned, fields);
+    }
+    if !replace.is_empty() || planned != *prior {
+        mark_computed_unknown(&mut planned, fields);
+    }
 
     Plan {
         planned,
-        requires_replace,
+        requires_replace: replace.iter().map(to_attribute_path).collect(),
     }
 }
 
-/// Compute the attribute paths that force replacement: `force_new` attributes
-/// whose value differs from prior. Only meaningful on update (a create — null
-/// prior — never replaces).
-fn requires_replace(prior: &Value, proposed: &Value, block: &Block) -> Vec<AttributePath> {
-    let (Value::Object(prior_fields), Value::Object(proposed_fields)) = (prior, proposed) else {
-        return Vec::new();
-    };
-
-    let mut paths = Vec::new();
-    for attr in &block.attributes {
-        if !attr.force_new {
-            continue;
-        }
-        let before = prior_fields.get(&attr.name);
-        let after = proposed_fields.get(&attr.name);
-        if before != after {
-            paths.push(to_attribute_path(&Path::from(attr.name.as_str())));
-        }
-    }
-    paths
-}
-
-/// Apply attribute defaults and mark computed attributes unknown.
+/// Fill in the declared default of every attribute `config` leaves unset.
 ///
-/// For each non-required attribute left unset (null): a declared `default` fills
-/// it (and wins — a default is a known value); otherwise a computed attribute is
-/// marked unknown. Computed attributes are *always* marked unknown when
-/// `replacing` (the object is effectively fresh). Recurses into nested blocks so
-/// defaults and computed attributes *inside* a block are handled too (otherwise a
-/// computed-in-block applied value would trip Terraform's "inconsistent result
-/// after apply" against a known-null plan).
-fn mark_computed_unknown(proposed: Value, block: &Block, replacing: bool) -> Value {
-    let Value::Object(mut fields) = proposed else {
-        return proposed;
+/// Set elements cannot be paired with their config counterpart, so inside a set a
+/// default only fills a value that is null in `value` itself.
+pub fn apply_defaults(value: &mut Value, config: &Value, fields: Fields<'_>) {
+    let Value::Object(object) = value else {
+        return;
     };
-    mark_attributes(&mut fields, &block.attributes, replacing);
-    for nested in &block.nested_blocks {
-        if let Some(value) = fields.remove(&nested.name) {
-            fields.insert(
-                nested.name.clone(),
-                mark_block_computed_unknown(value, &nested.block, nested.nesting, replacing),
-            );
-        }
-    }
-    Value::Object(fields)
-}
-
-/// Walk a set of attributes over an object's fields, applying defaults, marking
-/// computed attributes unknown, and recursing into any nested-attribute
-/// (`nested_type`) values. Shared by the top-level block and every nested type.
-fn mark_attributes(
-    fields: &mut BTreeMap<String, Value>,
-    attributes: &[AttributeSchema],
-    replacing: bool,
-) {
-    for attr in attributes {
-        // Recurse into a nested attribute first: its own value may hold inner
-        // computed fields to mark, independent of the container's disposition.
-        if let Some(nested) = &attr.nested_type {
-            if let Some(value) = fields.remove(&attr.name) {
-                fields.insert(
-                    attr.name.clone(),
-                    mark_nested_type_computed_unknown(value, nested, replacing),
-                );
-            }
-        }
-        if attr.required {
-            continue;
-        }
-        let is_null = matches!(fields.get(&attr.name), Some(Value::Null) | None);
-        // A default fills an unset optional attribute (and takes precedence over
-        // the computed-unknown marking below — a defaulted value is known).
-        if is_null {
-            if let Some(default) = &attr.default {
-                fields.insert(attr.name.clone(), default.clone());
-                continue;
-            }
-        }
-        if attr.computed && (replacing || is_null) {
-            fields.insert(attr.name.clone(), Value::Unknown);
-        }
-    }
-}
-
-/// Recurse [`mark_attributes`] into a nested-attribute value, walking each object
-/// per its nesting mode (a single object, or the objects of a list/set/map).
-/// Non-object shapes (null/unknown) pass through untouched.
-fn mark_nested_type_computed_unknown(value: Value, nested: &NestedType, replacing: bool) -> Value {
-    let element = |v: Value| match v {
-        Value::Object(mut fields) => {
-            mark_attributes(&mut fields, &nested.attributes, replacing);
-            Value::Object(fields)
-        }
+    let configured = |name: &str| match config {
+        Value::Object(c) => c.get(name).unwrap_or(&Value::Null),
         other => other,
     };
-    match nested.nesting {
-        NestingMode::Single => element(value),
-        NestingMode::List => match value {
-            Value::List(items) => Value::List(items.into_iter().map(element).collect()),
-            other => other,
-        },
-        NestingMode::Set => match value {
-            Value::Set(items) => Value::Set(items.into_iter().map(element).collect()),
-            other => other,
-        },
-        NestingMode::Map => match value {
-            Value::Map(entries) => {
-                Value::Map(entries.into_iter().map(|(k, v)| (k, element(v))).collect())
+    for attr in fields.attributes {
+        if let Some(default) = attr.disposition.default_value() {
+            if configured(&attr.name).is_null() {
+                object.insert(attr.name.clone(), default.clone());
             }
-            other => other,
-        },
-    }
-}
-
-/// Recurse [`mark_computed_unknown`] into a nested block's value, walking each
-/// element per its nesting mode (a single object, or the objects of a
-/// list/set/map). Non-object shapes (null/unknown) pass through untouched.
-fn mark_block_computed_unknown(
-    value: Value,
-    block: &Block,
-    nesting: NestingMode,
-    replacing: bool,
-) -> Value {
-    let element = |v: Value| mark_computed_unknown(v, block, replacing);
-    match nesting {
-        NestingMode::Single => element(value),
-        NestingMode::List => match value {
-            Value::List(items) => Value::List(items.into_iter().map(element).collect()),
-            other => other,
-        },
-        NestingMode::Set => match value {
-            Value::Set(items) => Value::Set(items.into_iter().map(element).collect()),
-            other => other,
-        },
-        NestingMode::Map => match value {
-            Value::Map(entries) => {
-                Value::Map(entries.into_iter().map(|(k, v)| (k, element(v))).collect())
-            }
-            other => other,
-        },
-    }
-}
-
-/// Apply a resource's [`PlanModifications`] to the mechanically-produced plan:
-/// reset `keep_prior` attributes to their `prior` value (diff suppression), mark
-/// the targeted attributes unknown (walking into nested blocks/collections), and
-/// add `require_replace` paths (deduped against the mechanical ones).
-pub fn apply_modifications(plan: &mut Plan, mods: PlanModifications, prior: &Value) {
-    for path in &mods.keep_prior {
-        if let Some(prior_value) = get_at_path(prior, &path.0) {
-            set_at_path(&mut plan.planned, &path.0, prior_value);
         }
     }
+    for (name, nesting, child) in fields.children() {
+        let Some(nested) = object.get_mut(name) else {
+            continue;
+        };
+        if nesting == NestingMode::Set {
+            for element in elements_mut(nested) {
+                let own = element.clone();
+                apply_defaults(element, &own, child);
+            }
+        } else {
+            for (element, config) in aligned_mut(nested, configured(name), nesting) {
+                apply_defaults(element, config, child);
+            }
+        }
+    }
+}
+
+/// Collect the paths of changed `force_new` attributes. A change inside a
+/// collection is reported at the collection: its elements may have moved, so an
+/// element path need not mean the same thing before and after.
+fn replaced_paths(
+    prior: &Value,
+    planned: &Value,
+    fields: Fields<'_>,
+    at: &Path,
+    out: &mut Vec<Path>,
+) {
+    let (Value::Object(before), Value::Object(after)) = (prior, planned) else {
+        return;
+    };
+    let null = Value::Null;
+    for attr in fields.attributes.iter().filter(|a| a.force_new) {
+        if before.get(&attr.name).unwrap_or(&null) != after.get(&attr.name).unwrap_or(&null) {
+            out.push(at.clone().attribute(&attr.name));
+        }
+    }
+    for (name, nesting, child) in fields.children() {
+        let path = at.clone().attribute(name);
+        // Already replacing because of the container itself.
+        if out.contains(&path) || child.find(&|a| a.force_new).is_none() {
+            continue;
+        }
+        let (before, after) = (
+            before.get(name).unwrap_or(&null),
+            after.get(name).unwrap_or(&null),
+        );
+        match (nesting, before, after) {
+            (NestingMode::Single, Value::Object(_), Value::Object(_)) => {
+                replaced_paths(before, after, child, &path, out);
+            }
+            _ if force_new_part(before, child) != force_new_part(after, child) => out.push(path),
+            _ => {}
+        }
+    }
+}
+
+/// `value` reduced to its `force_new` attributes, so "did anything that forces
+/// replacement change?" is plain equality.
+fn force_new_part(value: &Value, fields: Fields<'_>) -> Value {
+    let each = |items: &[Value]| items.iter().map(|v| force_new_part(v, fields)).collect();
+    match value {
+        Value::Object(object) => {
+            let field = |name: &str| object.get(name).unwrap_or(&Value::Null);
+            let attributes = fields
+                .attributes
+                .iter()
+                .filter(|a| a.force_new)
+                .map(|a| (a.name.clone(), field(&a.name).clone()));
+            let children = fields
+                .children()
+                .map(|(name, _, child)| (name.to_string(), force_new_part(field(name), child)));
+            Value::Object(children.chain(attributes).collect())
+        }
+        Value::List(items) => Value::List(each(items)),
+        Value::Set(items) => Value::Set(each(items)),
+        Value::Map(entries) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), force_new_part(v, fields)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Mark every provider-filled attribute that has no value yet as unknown.
+fn mark_computed_unknown(value: &mut Value, fields: Fields<'_>) {
+    let Value::Object(object) = value else {
+        return;
+    };
+    for (name, _, child) in fields.children() {
+        if let Some(nested) = object.get_mut(name) {
+            for element in elements_mut(nested) {
+                mark_computed_unknown(element, child);
+            }
+        }
+    }
+    for attr in fields.attributes {
+        if attr.disposition.is_provider_filled() {
+            let slot = object.entry(attr.name.clone()).or_insert(Value::Null);
+            if slot.is_null() {
+                *slot = Value::Unknown;
+            }
+        }
+    }
+}
+
+/// Reset each path in `proposed` and `config` to its prior value: diff suppression
+/// requested by `modify_plan`. Done on the planner's *inputs*, so planning again
+/// also drops a replacement or a recompute that only the suppressed change caused.
+pub fn keep_prior(paths: &[Path], prior: &Value, proposed: &mut Value, config: &mut Value) {
+    for path in paths {
+        if let Some(kept) = get_at_path(prior, &path.0) {
+            set_at_path(proposed, &path.0, kept.clone());
+            set_at_path(config, &path.0, kept.clone());
+        }
+    }
+}
+
+/// Apply the unknown/replace parts of a resource's [`PlanModifications`]
+/// ([`keep_prior`] covers the rest).
+pub fn apply_modifications(plan: &mut Plan, mods: &PlanModifications) {
     for path in &mods.unknown {
         set_at_path(&mut plan.planned, &path.0, Value::Unknown);
     }
@@ -222,20 +219,9 @@ pub fn apply_modifications(plan: &mut Plan, mods: PlanModifications, prior: &Val
     }
 }
 
-/// Walk `value` along `steps` and return a clone of the addressed leaf, or `None`
-/// if a step doesn't resolve (mirroring [`set_at_path`]'s tolerance).
-fn get_at_path(value: &Value, steps: &[PathStep]) -> Option<Value> {
-    let Some((step, rest)) = steps.split_first() else {
-        return Some(value.clone());
-    };
-    match (step, value) {
-        (PathStep::Attribute(name), Value::Object(fields)) => get_at_path(fields.get(name)?, rest),
-        (PathStep::Index(index), Value::List(items) | Value::Set(items)) => {
-            get_at_path(items.get(usize::try_from(*index).ok()?)?, rest)
-        }
-        (PathStep::Key(key), Value::Map(entries)) => get_at_path(entries.get(key)?, rest),
-        _ => None,
-    }
+/// The value at `steps`, or `None` if a step doesn't resolve.
+fn get_at_path<'a>(value: &'a Value, steps: &[PathStep]) -> Option<&'a Value> {
+    steps.iter().try_fold(value, |v, step| step.descend(v))
 }
 
 /// Walk `value` along `steps` and overwrite the addressed leaf with `leaf`. A
@@ -290,27 +276,44 @@ fn to_attribute_path(path: &Path) -> AttributePath {
 mod tests {
     use std::collections::BTreeMap;
 
-    use terraform_ir::{AttributeSchema, Block, NestedBlock, NestedType, NestingMode};
+    use terraform_ir::{AttributeSchema, Block, Disposition, NestedBlock, NestedType};
     use terraform_value::{Type, Value};
 
     use super::*;
+
+    /// Plan where the config is the proposal with the provider's own values
+    /// (`arn`, …) left out, as Terraform builds it.
+    fn plan(prior: &Value, proposed: Value, block: &Block) -> Plan {
+        fn config(v: &Value, fields: Fields<'_>) -> Value {
+            let Value::Object(o) = v else {
+                return v.clone();
+            };
+            let mut o = o.clone();
+            for a in fields.attributes {
+                if a.disposition == Disposition::Computed {
+                    o.insert(a.name.clone(), Value::Null);
+                }
+            }
+            for (name, _, child) in fields.children() {
+                if let Some(Value::List(items)) = o.get_mut(name) {
+                    items.iter_mut().for_each(|i| *i = config(i, child));
+                }
+            }
+            Value::Object(o)
+        }
+        let config = config(&proposed, block.fields());
+        super::plan(prior, proposed, &config, block.fields())
+    }
 
     fn block() -> Block {
         Block {
             attributes: vec![
                 AttributeSchema {
                     force_new: true,
-                    required: true,
-                    ..AttributeSchema::new("name", Type::String)
+                    ..AttributeSchema::new("name", Type::String, Disposition::REQUIRED)
                 },
-                AttributeSchema {
-                    computed: true,
-                    ..AttributeSchema::new("arn", Type::String)
-                },
-                AttributeSchema {
-                    optional: true,
-                    ..AttributeSchema::new("note", Type::String)
-                },
+                AttributeSchema::new("arn", Type::String, Disposition::Computed),
+                AttributeSchema::new("note", Type::String, Disposition::OPTIONAL),
             ],
             nested_blocks: Vec::new(),
         }
@@ -379,22 +382,15 @@ mod tests {
         Block {
             attributes: vec![AttributeSchema {
                 force_new: true,
-                required: true,
-                ..AttributeSchema::new("name", Type::String)
+                ..AttributeSchema::new("name", Type::String, Disposition::REQUIRED)
             }],
             nested_blocks: vec![NestedBlock {
                 name: "settings".into(),
                 nesting: NestingMode::List,
                 block: Block {
                     attributes: vec![
-                        AttributeSchema {
-                            required: true,
-                            ..AttributeSchema::new("key", Type::String)
-                        },
-                        AttributeSchema {
-                            computed: true,
-                            ..AttributeSchema::new("id", Type::String)
-                        },
+                        AttributeSchema::new("key", Type::String, Disposition::REQUIRED),
+                        AttributeSchema::new("id", Type::String, Disposition::Computed),
                     ],
                     nested_blocks: Vec::new(),
                 },
@@ -408,15 +404,12 @@ mod tests {
     fn default_applies_to_unset_optional_attribute() {
         let block = Block {
             attributes: vec![
-                AttributeSchema {
-                    required: true,
-                    ..AttributeSchema::new("name", Type::String)
-                },
-                AttributeSchema {
-                    optional: true,
-                    default: Some(Value::String("us-east-1".into())),
-                    ..AttributeSchema::new("region", Type::String)
-                },
+                AttributeSchema::new("name", Type::String, Disposition::REQUIRED),
+                AttributeSchema::new(
+                    "region",
+                    Type::String,
+                    Disposition::Default(Value::String("us-east-1".into())),
+                ),
             ],
             nested_blocks: Vec::new(),
         };
@@ -452,12 +445,11 @@ mod tests {
         // An optional+computed attribute with a default takes the default (a known
         // value) rather than going unknown.
         let block = Block {
-            attributes: vec![AttributeSchema {
-                optional: true,
-                computed: true,
-                default: Some(Value::from(5.0)),
-                ..AttributeSchema::new("size", Type::Number)
-            }],
+            attributes: vec![AttributeSchema::new(
+                "size",
+                Type::Number,
+                Disposition::Default(Value::from(5.0)),
+            )],
             nested_blocks: Vec::new(),
         };
         let p = plan(&Value::Null, obj(&[("size", Value::Null)]), &block);
@@ -488,28 +480,22 @@ mod tests {
     fn block_with_nested_attribute() -> Block {
         Block {
             attributes: vec![
+                AttributeSchema::new("name", Type::String, Disposition::REQUIRED),
                 AttributeSchema {
-                    required: true,
-                    ..AttributeSchema::new("name", Type::String)
-                },
-                AttributeSchema {
-                    required: true,
                     nested_type: Some(NestedType {
                         nesting: NestingMode::List,
                         attributes: vec![
-                            AttributeSchema {
-                                required: true,
-                                ..AttributeSchema::new("url", Type::String)
-                            },
-                            AttributeSchema {
-                                computed: true,
-                                ..AttributeSchema::new("health", Type::String)
-                            },
+                            AttributeSchema::new("url", Type::String, Disposition::REQUIRED),
+                            AttributeSchema::new("health", Type::String, Disposition::Computed),
                         ],
                     }),
                     // The cty `ty` is irrelevant to computed-unknown marking (which
                     // reads only `nested_type`); a list placeholder keeps the test lean.
-                    ..AttributeSchema::new("endpoints", Type::list(Type::String))
+                    ..AttributeSchema::new(
+                        "endpoints",
+                        Type::list(Type::String),
+                        Disposition::REQUIRED,
+                    )
                 },
             ],
             nested_blocks: Vec::new(),
@@ -579,11 +565,7 @@ mod tests {
             ]),
             &block(),
         );
-        apply_modifications(
-            &mut plan,
-            PlanModifications::new().unknown("arn"),
-            &Value::Null,
-        );
+        apply_modifications(&mut plan, &PlanModifications::new().unknown("arn"));
         assert!(fields(&plan.planned)["arn"].is_unknown());
     }
 
@@ -602,9 +584,8 @@ mod tests {
 
         apply_modifications(
             &mut plan,
-            PlanModifications::new()
+            &PlanModifications::new()
                 .unknown(Path::root().attribute("settings").index(0).attribute("id")),
-            &Value::Null,
         );
 
         let Value::List(items) = &fields(&plan.planned)["settings"] else {
@@ -632,10 +613,9 @@ mod tests {
         // Index into a non-list, and a missing attribute: both silently skipped.
         apply_modifications(
             &mut plan,
-            PlanModifications::new()
+            &PlanModifications::new()
                 .unknown(Path::root().attribute("name").index(3))
                 .unknown("does_not_exist"),
-            &Value::Null,
         );
         assert_eq!(
             plan.planned, before,
@@ -652,9 +632,8 @@ mod tests {
         );
         apply_modifications(
             &mut plan,
-            PlanModifications::new()
+            &PlanModifications::new()
                 .require_replace(Path::root().attribute("settings").index(0).attribute("id")),
-            &Value::Null,
         );
         assert_eq!(plan.requires_replace.len(), 1);
         let steps = &plan.requires_replace[0].steps;
@@ -689,11 +668,7 @@ mod tests {
         let mut plan = plan(&prior, proposed, &block());
         assert_eq!(plan.requires_replace.len(), 1);
         // The author also asks to replace on `name`: deduped, not doubled.
-        apply_modifications(
-            &mut plan,
-            PlanModifications::new().require_replace("name"),
-            &prior,
-        );
+        apply_modifications(&mut plan, &PlanModifications::new().require_replace("name"));
         assert_eq!(
             plan.requires_replace.len(),
             1,
@@ -702,29 +677,201 @@ mod tests {
     }
 
     #[test]
-    fn modification_keep_prior_resets_to_the_prior_value() {
+    fn keep_prior_also_undoes_a_replacement_it_caused() {
         let prior = obj(&[
-            ("name", Value::String("a".into())),
-            ("arn", Value::String("arn:lower".into())),
+            ("name", Value::String("vault".into())),
+            ("arn", Value::String("arn:vault".into())),
             ("note", Value::Null),
         ]);
-        // A case-only change to `arn` the rule deems semantically equal.
-        let proposed = obj(&[
-            ("name", Value::String("a".into())),
-            ("arn", Value::String("ARN:LOWER".into())),
+        let mut proposed = obj(&[
+            ("name", Value::String("VAULT".into())),
+            ("arn", Value::String("arn:vault".into())),
             ("note", Value::Null),
         ]);
-        let mut plan = plan(&prior, proposed, &block());
-        apply_modifications(
-            &mut plan,
-            PlanModifications::new().keep_prior("arn"),
+        let mut config = proposed.clone();
+        keep_prior(&[Path::from("name")], &prior, &mut proposed, &mut config);
+        let p = super::plan(&prior, proposed, &config, block().fields());
+        assert_eq!(p.planned, prior, "a no-op");
+        assert!(p.requires_replace.is_empty());
+    }
+
+    /// `disk` blocks whose `kind` forces replacement, plus an optional+computed
+    /// `size` and a defaulted `region` at the top.
+    fn machine(nesting: NestingMode) -> Block {
+        Block {
+            attributes: vec![
+                AttributeSchema {
+                    force_new: true,
+                    ..AttributeSchema::new("name", Type::String, Disposition::REQUIRED)
+                },
+                AttributeSchema::new("size", Type::String, Disposition::OptionalComputed),
+                AttributeSchema {
+                    force_new: true,
+                    ..AttributeSchema::new(
+                        "region",
+                        Type::String,
+                        Disposition::Default(Value::String("eu".into())),
+                    )
+                },
+            ],
+            nested_blocks: vec![NestedBlock {
+                name: "disk".into(),
+                nesting,
+                block: Block {
+                    attributes: vec![
+                        AttributeSchema {
+                            force_new: true,
+                            ..AttributeSchema::new("kind", Type::String, Disposition::REQUIRED)
+                        },
+                        AttributeSchema::new("label", Type::String, Disposition::OPTIONAL),
+                    ],
+                    nested_blocks: Vec::new(),
+                },
+                min_items: 0,
+                max_items: 0,
+            }],
+        }
+    }
+
+    fn s(v: &str) -> Value {
+        Value::String(v.into())
+    }
+
+    #[test]
+    fn replacement_keeps_what_the_user_configured() {
+        let block = machine(NestingMode::List);
+        let state = |name: &str, size: Value, region: Value| {
+            obj(&[
+                ("name", s(name)),
+                ("size", size),
+                ("region", region),
+                ("disk", Value::List(vec![])),
+            ])
+        };
+        let prior = state("a", s("big"), s("eu"));
+        // Set in config: survives.
+        let p = super::plan(
             &prior,
+            state("b", s("big"), s("eu")),
+            &state("b", s("big"), Value::Null),
+            block.fields(),
         );
-        assert_eq!(
-            fields(&plan.planned)["arn"],
-            Value::String("arn:lower".into()),
-            "keep_prior resets the attribute to its prior value"
+        assert_eq!(p.requires_replace.len(), 1);
+        assert_eq!(fields(&p.planned)["size"], s("big"));
+        assert_eq!(fields(&p.planned)["region"], s("eu"), "still the default");
+        // Only carried over from prior: the new object gets its own.
+        let p = super::plan(
+            &prior,
+            state("b", s("big"), s("eu")),
+            &state("b", Value::Null, Value::Null),
+            block.fields(),
         );
+        assert!(fields(&p.planned)["size"].is_unknown());
+    }
+
+    #[test]
+    fn unsetting_an_attribute_returns_to_its_default() {
+        let block = machine(NestingMode::List);
+        let state = |region: Value| {
+            obj(&[
+                ("name", s("a")),
+                ("size", s("auto")),
+                ("region", region),
+                ("disk", Value::List(vec![])),
+            ])
+        };
+        // Terraform proposes the prior value for an unset computed attribute.
+        let p = super::plan(
+            &state(s("us")),
+            state(s("us")),
+            &state(Value::Null),
+            block.fields(),
+        );
+        assert_eq!(fields(&p.planned)["region"], s("eu"));
+        assert_eq!(p.requires_replace.len(), 1, "region is force_new");
+        // Already at the default: nothing to do.
+        let p = super::plan(
+            &state(s("eu")),
+            state(s("eu")),
+            &state(Value::Null),
+            block.fields(),
+        );
+        assert_eq!(p.planned, state(s("eu")));
+        assert!(p.requires_replace.is_empty());
+    }
+
+    #[test]
+    fn a_legitimately_null_computed_value_converges() {
+        let prior = obj(&[
+            ("name", s("a")),
+            ("arn", Value::Null),
+            ("note", Value::Null),
+        ]);
+        let p = plan(&prior, prior.clone(), &block());
+        assert_eq!(p.planned, prior, "no change, no diff");
+        // Once something does change, it may get a value.
+        let mut changed = fields(&prior).clone();
+        changed.insert("note".into(), s("new"));
+        let p = plan(&prior, Value::Object(changed), &block());
+        assert!(fields(&p.planned)["arn"].is_unknown());
+    }
+
+    #[test]
+    fn force_new_inside_blocks_forces_replacement() {
+        let disk = |kind: &str, label: &str| obj(&[("kind", s(kind)), ("label", s(label))]);
+        let cases = [
+            (NestingMode::Single, disk("ssd", "x"), disk("hdd", "x"), 2),
+            (
+                NestingMode::List,
+                Value::List(vec![disk("ssd", "x")]),
+                Value::List(vec![disk("hdd", "x")]),
+                1,
+            ),
+            (
+                NestingMode::Set,
+                Value::Set(vec![disk("ssd", "x")]),
+                Value::Set(vec![disk("ssd", "x"), disk("hdd", "y")]),
+                1,
+            ),
+        ];
+        for (nesting, before, after, path_len) in cases {
+            let block = machine(nesting);
+            let state = |d: &Value| {
+                obj(&[
+                    ("name", s("a")),
+                    ("size", s("big")),
+                    ("region", s("eu")),
+                    ("disk", d.clone()),
+                ])
+            };
+            let p = super::plan(
+                &state(&before),
+                state(&after),
+                &state(&after),
+                block.fields(),
+            );
+            assert_eq!(p.requires_replace.len(), 1, "{nesting:?}");
+            assert_eq!(p.requires_replace[0].steps.len(), path_len, "{nesting:?}");
+        }
+
+        // Other changes in the block, and reordering a set, are in-place or no-ops.
+        let block = machine(NestingMode::Set);
+        let state = |d: Vec<Value>| {
+            obj(&[
+                ("name", s("a")),
+                ("size", s("big")),
+                ("region", s("eu")),
+                ("disk", Value::Set(d)),
+            ])
+        };
+        let prior = state(vec![disk("ssd", "x"), disk("hdd", "y")]);
+        for after in [
+            state(vec![disk("hdd", "y"), disk("ssd", "x")]),
+            state(vec![disk("ssd", "relabelled"), disk("hdd", "y")]),
+        ] {
+            let p = super::plan(&prior, after.clone(), &after, block.fields());
+            assert!(p.requires_replace.is_empty());
+        }
     }
 
     #[test]

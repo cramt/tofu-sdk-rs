@@ -78,7 +78,7 @@ use std::convert::TryFrom;
 use std::sync::Arc;
 
 use facet::{Def, Facet, Shape, Type as FType, UserType};
-use terraform_value::Value;
+use terraform_value::{wrapper_of, Value};
 
 /// A value-level canonicalizer: maps a `Value` to its canonical representative.
 /// For a quotient type it is `to_proxy(parse(v))`; for anything it never sees as a
@@ -193,12 +193,15 @@ where
     })
 }
 
-/// Peel `Option` wrappers and report whether the underlying type is a container
+/// Peel `Option`/`Computed`/`TfValue` wrappers and report whether the underlying type is a container
 /// proxy (a quotient). Returns the proxy-bearing shape if so, else `None` — used by
 /// [`Canon::harvest`] to decide which fields carry a canonicalizer.
 fn quotient_inner(shape: &'static Shape) -> Option<&'static Shape> {
     if shape.has_any_proxy() {
         return Some(shape);
+    }
+    if let Some((_, inner)) = wrapper_of(shape) {
+        return quotient_inner(inner);
     }
     match shape.def {
         Def::Option(opt) => quotient_inner(opt.t),
@@ -231,12 +234,7 @@ pub fn keep_prior(prior: &Value, proposed: &mut Value, canon: &Canon) {
     if canon.is_empty() {
         return;
     }
-    // Null/unknown prior (create, or a not-yet-known object) → nothing to keep.
-    // A field-level `Unknown` inside the prior object never canonicalizes equal to
-    // a concrete proposed string (the `string_quotient` closure passes `Unknown`
-    // through unchanged), so an unknown prior field is never suppressed — correct,
-    // since a configured resource's applied state holds concrete values, not
-    // unknowns.
+    // Null/unknown prior (create, or a not-yet-known object): nothing to keep.
     let Value::Object(prior_fields) = prior else {
         return;
     };
@@ -250,7 +248,13 @@ pub fn keep_prior(prior: &Value, proposed: &mut Value, canon: &Canon) {
         let Some(proposed_value) = proposed_fields.get(name) else {
             continue;
         };
-        if canonicalize(prior_value) == canonicalize(proposed_value) {
+        // Null and unknown are not members of the quotient. An `Option` would decode
+        // both the same way, and planning null for an unknown is an invalid plan.
+        let has_value = |v: &Value| !v.is_null() && !v.is_unknown();
+        if has_value(prior_value)
+            && has_value(proposed_value)
+            && canonicalize(prior_value) == canonicalize(proposed_value)
+        {
             let kept = prior_value.clone();
             proposed_fields.insert(name.clone(), kept);
         }
@@ -302,6 +306,21 @@ mod tests {
         type Error = Infallible;
         fn try_from(id: &CiId) -> Result<Self, Self::Error> {
             Ok(id.0.clone())
+        }
+    }
+
+    #[test]
+    fn null_and_unknown_are_never_equal_to_a_value_or_each_other() {
+        let canon = Canon::harvest::<Model>();
+        let object = |alias: Value| Value::Object(BTreeMap::from([("alias".to_string(), alias)]));
+        for (prior, new) in [
+            (Value::Null, Value::Unknown),
+            (Value::String("a".into()), Value::Unknown),
+            (Value::Null, Value::String("a".into())),
+        ] {
+            let mut proposed = object(new.clone());
+            keep_prior(&object(prior), &mut proposed, &canon);
+            assert_eq!(proposed, object(new));
         }
     }
 
@@ -491,14 +510,13 @@ mod tests {
     #[test]
     fn end_to_end_no_replace_for_case_only_change_on_force_new_attr() {
         use crate::plan::plan;
-        use terraform_ir::{AttributeSchema, Block};
+        use terraform_ir::{AttributeSchema, Block, Disposition};
         use terraform_value::Type as CtyType;
 
         let block = Block {
             attributes: vec![AttributeSchema {
                 force_new: true,
-                required: true,
-                ..AttributeSchema::new("id", CtyType::String)
+                ..AttributeSchema::new("id", CtyType::String, Disposition::REQUIRED)
             }],
             nested_blocks: Vec::new(),
         };
@@ -508,7 +526,7 @@ mod tests {
         let mut proposed = obj(&[("id", "ABC")]);
 
         // Without the pre-pass: the force_new `id` "changed" → spurious replace.
-        let naive = plan(&prior, proposed.clone(), &block);
+        let naive = plan(&prior, proposed.clone(), &proposed, block.fields());
         assert_eq!(
             naive.requires_replace.len(),
             1,
@@ -517,7 +535,7 @@ mod tests {
 
         // With the pre-pass: the case-only change is suppressed → no replacement.
         keep_prior(&prior, &mut proposed, &canon);
-        let suppressed = plan(&prior, proposed, &block);
+        let suppressed = plan(&prior, proposed.clone(), &proposed, block.fields());
         assert!(
             suppressed.requires_replace.is_empty(),
             "semantic equality suppresses the spurious force_new replacement"

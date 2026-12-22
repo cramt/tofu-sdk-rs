@@ -1,5 +1,12 @@
 # Roadmap — landing the Rust core
 
+> **2026-12-22: contract rework.** An architecture review against a real engine changed
+> how several items below behave: decoding is strict (`Computed<T>`/`TfValue<T>`/
+> `Draft<M>` instead of zero values), the planner works from config, data sources take a
+> typed `Query` instead of `search_key` markers, failed creates keep checkpointed state,
+> and validation runs unconfigured. The "Done" notes below are history; AGENTS.md
+> describes the current behavior.
+
 Working backlog for the SDK, written so a fresh session (human or agent) can pick
 up any item cold. Read [AGENTS.md](../AGENTS.md) first for crate layout, the
 dynamic seam, and the gotchas; this file assumes that context.

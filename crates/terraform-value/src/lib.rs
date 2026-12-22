@@ -9,12 +9,15 @@
 //!    requires distinguishing a value that is *absent* (`Null`) from one that is
 //!    *not yet computable* (`Unknown`).
 //!
-//! Neither concept depends on the Terraform plugin protocol; both are part of the
-//! backend-agnostic core.
+//! Neither concept depends on the plugin protocol's wire format.
 
+mod computed;
 mod ty;
 mod value;
 
+#[cfg(feature = "facet")]
+pub use computed::{wrapper_of, Wrapper};
+pub use computed::{Computed, NotYetKnown};
 pub use ty::{ObjectAttr, Type};
 pub use value::{Number, Value};
 
@@ -35,6 +38,12 @@ pub enum TfValue<T> {
     Unknown,
     /// The value is definitively absent.
     Null,
+}
+
+impl<T> From<Option<T>> for TfValue<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(TfValue::Null, TfValue::Known)
+    }
 }
 
 impl<T> TfValue<T> {

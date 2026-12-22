@@ -11,10 +11,10 @@ use std::sync::Arc;
 use facet::Facet;
 use terraform_attrs as terraform;
 use terraform_runtime::{
-    async_trait, Action, ActionError, ConfigureError, Ctx, DataSource, DataSourceError,
-    DataSourceList, Diag, Ephemeral, EphemeralError, EphemeralFromResource, ListError, ListItem,
-    ListResource, Path, PlanModifications, Provider, ProviderService, Resource, ResourceError,
-    StateBackend, StateStore, StateStoreError, Timeouts,
+    async_trait, Action, ActionError, Computed, ConfigureError, Ctx, DataSource, DataSourceError,
+    DataSourceList, Diag, Draft, Ephemeral, EphemeralError, EphemeralFromResource, ListError,
+    ListItem, ListResource, Path, PlanModifications, Provider, ProviderService, Resource,
+    ResourceCtx, ResourceError, StateBackend, StateStore, StateStoreError, TfValue, Timeouts,
 };
 use terraform_tfplugin6::tfplugin6::{self, provider_server::Provider as _};
 use tonic::codegen::tokio_stream::StreamExt as _;
@@ -27,8 +27,7 @@ struct Bucket {
     /// The name of the bucket.
     #[facet(terraform::force_new)]
     name: String,
-    #[facet(terraform::computed)]
-    arn: String,
+    arn: Computed<String>,
     tags: HashMap<String, String>,
 }
 
@@ -38,7 +37,12 @@ struct BucketResource;
 impl Resource for BucketResource {
     type Model = Bucket;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: Bucket) -> Result<Bucket, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Bucket>,
+        mut planned: Bucket,
+    ) -> Result<Bucket, ResourceError> {
+        planned.arn = format!("arn:aws:s3:::{}", planned.name).into();
         Ok(planned)
     }
 }
@@ -47,55 +51,65 @@ impl Resource for BucketResource {
 #[facet(terraform::data_source("aws_s3_bucket"))]
 #[allow(dead_code)]
 struct BucketLookup {
-    #[facet(terraform::search_key(exclusive))]
     name: String,
-    #[facet(terraform::computed)]
-    arn: String,
+    arn: Computed<String>,
+}
+
+#[derive(Facet)]
+struct BucketName {
+    name: String,
 }
 
 struct BucketLookupDataSource;
 
 #[async_trait]
 impl DataSource for BucketLookupDataSource {
+    type Query = BucketName;
     type Model = BucketLookup;
 
     async fn read(
         &self,
         _ctx: &mut Ctx,
-        mut config: BucketLookup,
+        query: BucketName,
     ) -> Result<BucketLookup, DataSourceError> {
-        config.arn = format!("arn:aws:s3:::{}", config.name);
-        Ok(config)
+        Ok(BucketLookup {
+            arn: format!("arn:aws:s3:::{}", query.name).into(),
+            name: query.name,
+        })
     }
 }
 
-/// A plural data source model: looked up by a generic (`shared`) `cluster` key.
+/// A plural data source model: looked up by `cluster`.
 /// The plural builder appends `s`, so `data_source("server")` registers as
 /// `servers`.
 #[derive(Facet)]
 #[facet(terraform::data_source("server"))]
 #[allow(dead_code)]
 struct ServerLookup {
-    #[facet(terraform::search_key(shared))]
     cluster: String,
-    #[facet(terraform::computed)]
-    id: String,
+    id: Computed<String>,
+}
+
+#[derive(Facet)]
+struct Cluster {
+    cluster: String,
 }
 
 struct ServersByCluster;
 
 #[async_trait]
 impl DataSourceList for ServersByCluster {
+    type Query = Cluster;
     type Model = ServerLookup;
 
     async fn list(
         &self,
         _ctx: &mut Ctx,
-        query: ServerLookup,
+        query: Cluster,
     ) -> Result<Vec<ServerLookup>, DataSourceError> {
         Ok((0..2)
             .map(|i| ServerLookup {
-                id: format!("{}-{i}", query.cluster),
+                id: format!("{}-{i}", query.cluster).into(),
                 cluster: query.cluster.clone(),
             })
             .collect())
@@ -120,8 +134,7 @@ fn service() -> ProviderService {
 struct Vault {
     #[facet(terraform::identity)]
     id: String,
-    #[facet(terraform::computed)]
-    region: String,
+    region: Computed<String>,
 }
 
 struct VaultResource;
@@ -129,7 +142,11 @@ struct VaultResource;
 #[async_trait]
 impl Resource for VaultResource {
     type Model = Vault;
-    async fn create(&self, _ctx: &mut Ctx, planned: Vault) -> Result<Vault, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Vault>,
+        planned: Vault,
+    ) -> Result<Vault, ResourceError> {
         Ok(planned)
     }
 }
@@ -164,7 +181,7 @@ impl ListResource for VaultList {
                     format!("vault {id}"),
                     Vault {
                         id: id.to_string(),
-                        region: "us-east-1".to_string(),
+                        region: "us-east-1".to_string().into(),
                     },
                 )
             })
@@ -299,7 +316,11 @@ struct PlanModResource;
 impl Resource for PlanModResource {
     type Model = PlanMod;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: PlanMod) -> Result<PlanMod, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<PlanMod>,
+        planned: PlanMod,
+    ) -> Result<PlanMod, ResourceError> {
         Ok(planned)
     }
 
@@ -307,11 +328,13 @@ impl Resource for PlanModResource {
         &self,
         _ctx: &mut Ctx,
         prior: Option<PlanMod>,
-        proposed: PlanMod,
+        proposed: Draft<PlanMod>,
     ) -> Result<PlanModifications, ResourceError> {
         let mods = PlanModifications::new();
         match prior {
-            Some(prior) if prior.tier != proposed.tier => Ok(mods.require_replace("tier")),
+            Some(prior) if TfValue::from(prior.tier.clone()) != proposed.get("tier") => {
+                Ok(mods.require_replace("tier"))
+            }
             _ => Ok(mods),
         }
     }
@@ -359,7 +382,8 @@ async fn modify_plan_can_force_replacement() {
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "planmod".into(),
             prior_state: Some(state("a", "silver")),
-            proposed_new_state: Some(state("a", "gold")),
+            proposed_new_state: Some(state("a", "gold")).clone(),
+            config: Some(state("a", "gold")),
             ..Default::default()
         }))
         .await
@@ -377,7 +401,8 @@ async fn modify_plan_can_force_replacement() {
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "planmod".into(),
             prior_state: Some(state("a", "gold")),
-            proposed_new_state: Some(state("a", "gold")),
+            proposed_new_state: Some(state("a", "gold")).clone(),
+            config: Some(state("a", "gold")),
             ..Default::default()
         }))
         .await
@@ -429,7 +454,11 @@ struct CiResource;
 impl Resource for CiResource {
     type Model = CiThing;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: CiThing) -> Result<CiThing, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<CiThing>,
+        planned: CiThing,
+    ) -> Result<CiThing, ResourceError> {
         Ok(planned)
     }
 }
@@ -462,7 +491,8 @@ async fn semantic_equality_suppresses_spurious_replacement_in_plan() {
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "ci_thing".into(),
             prior_state: Some(state("aBc")),
-            proposed_new_state: Some(state("ABC")),
+            proposed_new_state: Some(state("ABC")).clone(),
+            config: Some(state("ABC")),
             ..Default::default()
         }))
         .await
@@ -487,7 +517,8 @@ async fn semantic_equality_suppresses_spurious_replacement_in_plan() {
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "ci_thing".into(),
             prior_state: Some(state("aBc")),
-            proposed_new_state: Some(state("xyz")),
+            proposed_new_state: Some(state("xyz")).clone(),
+            config: Some(state("xyz")),
             ..Default::default()
         }))
         .await
@@ -517,7 +548,11 @@ struct SlowResource;
 impl Resource for SlowResource {
     type Model = SlowThing;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: SlowThing) -> Result<SlowThing, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<SlowThing>,
+        planned: SlowThing,
+    ) -> Result<SlowThing, ResourceError> {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         Ok(planned)
     }
@@ -606,7 +641,11 @@ struct WoResource {
 impl Resource for WoResource {
     type Model = WoSecret;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: WoSecret) -> Result<WoSecret, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<WoSecret>,
+        planned: WoSecret,
+    ) -> Result<WoSecret, ResourceError> {
         *self.seen.lock().unwrap() = planned.password.clone();
         Ok(planned)
     }
@@ -703,8 +742,7 @@ struct PlanModNested {
 #[allow(dead_code)]
 struct Setting {
     key: String,
-    #[facet(terraform::computed)]
-    id: String,
+    id: Computed<String>,
 }
 
 struct PlanModNestedResource;
@@ -715,7 +753,7 @@ impl Resource for PlanModNestedResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<PlanModNested>,
         planned: PlanModNested,
     ) -> Result<PlanModNested, ResourceError> {
         Ok(planned)
@@ -725,7 +763,7 @@ impl Resource for PlanModNestedResource {
         &self,
         _ctx: &mut Ctx,
         _prior: Option<PlanModNested>,
-        _proposed: PlanModNested,
+        _proposed: Draft<PlanModNested>,
     ) -> Result<PlanModifications, ResourceError> {
         // Recompute the first setting's id by rule, addressing it by nested path.
         Ok(PlanModifications::new()
@@ -797,7 +835,8 @@ async fn modify_plan_marks_nested_block_attribute_unknown() {
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "planmod_nested".into(),
             prior_state: None,
-            proposed_new_state: Some(proposed),
+            proposed_new_state: Some(proposed.clone()),
+            config: Some(proposed),
             ..Default::default()
         }))
         .await
@@ -843,7 +882,7 @@ impl Resource for CancelProbeResource {
 
     async fn create(
         &self,
-        ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<CancelProbe>,
         planned: CancelProbe,
     ) -> Result<CancelProbe, ResourceError> {
         // Observe cancellation through the handler ctx (it carries the same token
@@ -1111,7 +1150,8 @@ async fn plan_then_apply_create_round_trips() {
     let plan = svc
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "aws_s3_bucket".into(),
-            proposed_new_state: Some(proposed_dv.clone()),
+            proposed_new_state: Some(proposed_dv.clone()).clone(),
+            config: Some(proposed_dv.clone()),
             ..Default::default()
         }))
         .await
@@ -1174,8 +1214,7 @@ struct AwsClient {
 #[allow(dead_code)]
 struct RegionBucket {
     name: String,
-    #[facet(terraform::computed)]
-    region: String,
+    region: Computed<String>,
 }
 
 struct RegionResource {
@@ -1188,10 +1227,10 @@ impl Resource for RegionResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<RegionBucket>,
         mut planned: RegionBucket,
     ) -> Result<RegionBucket, ResourceError> {
-        planned.region = self.client.region.clone();
+        planned.region = self.client.region.clone().into();
         Ok(planned)
     }
 }
@@ -1369,9 +1408,9 @@ async fn configure_provider_accepts_good_config_when_fallible() {
 async fn validate_provider_config_surfaces_diagnostics() {
     let svc = Provider::builder()
         .provider_config::<AwsConfig>()
-        .validate_config(|cfg: AwsConfig| async move {
-            match cfg.region.as_deref() {
-                Some("bad") => {
+        .validate_config(|cfg: Draft<AwsConfig>| async move {
+            match cfg.get::<String>("region") {
+                TfValue::Known(r) if r == "bad" => {
                     vec![Diag::error("invalid region", "`bad` is reserved").at(["region"])]
                 }
                 _ => Vec::new(),
@@ -1532,20 +1571,14 @@ impl terraform_runtime::DynResource for DynEchoArn {
 
 #[tokio::test]
 async fn dyn_resource_serves_from_hand_built_schema() {
-    use terraform_ir::{AttributeSchema, Block};
+    use terraform_ir::{AttributeSchema, Block, Disposition};
     use terraform_value::{ObjectAttr, Type, Value};
 
     // The IR a non-Rust frontend would construct from its own schema description.
     let block = Block {
         attributes: vec![
-            AttributeSchema {
-                required: true,
-                ..AttributeSchema::new("name", Type::String)
-            },
-            AttributeSchema {
-                computed: true,
-                ..AttributeSchema::new("arn", Type::String)
-            },
+            AttributeSchema::new("name", Type::String, Disposition::REQUIRED),
+            AttributeSchema::new("arn", Type::String, Disposition::Computed),
         ],
         nested_blocks: vec![],
     };
@@ -1684,7 +1717,11 @@ struct FailingResource;
 impl Resource for FailingResource {
     type Model = Failing;
 
-    async fn create(&self, _ctx: &mut Ctx, _planned: Failing) -> Result<Failing, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Failing>,
+        _planned: Failing,
+    ) -> Result<Failing, ResourceError> {
         Err(ResourceError::new("create failed")
             .with_detail("the backend rejected it")
             .at(["name"])
@@ -1803,14 +1840,15 @@ impl terraform_runtime::DynResource for PanicOnCreate {
 
 #[tokio::test]
 async fn handler_panic_becomes_diagnostic() {
-    use terraform_ir::{AttributeSchema, Block};
+    use terraform_ir::{AttributeSchema, Block, Disposition};
     use terraform_value::{ObjectAttr, Type, Value};
 
     let block = Block {
-        attributes: vec![AttributeSchema {
-            required: true,
-            ..AttributeSchema::new("name", Type::String)
-        }],
+        attributes: vec![AttributeSchema::new(
+            "name",
+            Type::String,
+            Disposition::REQUIRED,
+        )],
         nested_blocks: vec![],
     };
     let provider = Provider::builder()
@@ -1862,19 +1900,13 @@ async fn handler_panic_becomes_diagnostic() {
 
 #[tokio::test]
 async fn validate_resource_config_surfaces_diagnostics() {
-    use terraform_ir::{AttributeSchema, Block};
+    use terraform_ir::{AttributeSchema, Block, Disposition};
     use terraform_value::{ObjectAttr, Type, Value};
 
     let block = Block {
         attributes: vec![
-            AttributeSchema {
-                required: true,
-                ..AttributeSchema::new("name", Type::String)
-            },
-            AttributeSchema {
-                computed: true,
-                ..AttributeSchema::new("arn", Type::String)
-            },
+            AttributeSchema::new("name", Type::String, Disposition::REQUIRED),
+            AttributeSchema::new("arn", Type::String, Disposition::Computed),
         ],
         nested_blocks: vec![],
     };
@@ -1959,7 +1991,11 @@ struct CtxProbeResource;
 impl Resource for CtxProbeResource {
     type Model = Probe;
 
-    async fn create(&self, ctx: &mut Ctx, planned: Probe) -> Result<Probe, ResourceError> {
+    async fn create(
+        &self,
+        ctx: &mut ResourceCtx<Probe>,
+        planned: Probe,
+    ) -> Result<Probe, ResourceError> {
         ctx.warn("deprecated", "`name` will be renamed soon");
         ctx.set_private(b"token-42".to_vec());
         Ok(planned)
@@ -2233,8 +2269,7 @@ async fn variadic_function_splits_heterogeneous_leading_and_trailing_args() {
 #[allow(dead_code)]
 struct Token {
     role: String,
-    #[facet(terraform::computed)]
-    token: String,
+    token: Computed<String>,
 }
 
 struct TokenEphemeral;
@@ -2244,7 +2279,7 @@ impl Ephemeral for TokenEphemeral {
     type Model = Token;
 
     async fn open(&self, ctx: &mut Ctx, mut config: Token) -> Result<Token, EphemeralError> {
-        config.token = format!("tok-{}", config.role);
+        config.token = format!("tok-{}", config.role).into();
         ctx.set_private(config.role.clone().into_bytes());
         ctx.renew_after(std::time::Duration::from_secs(300));
         Ok(config)
@@ -2410,8 +2445,7 @@ async fn close_ephemeral_reads_handle_and_surfaces_errors() {
 #[allow(dead_code)]
 struct TempRule {
     cidr: String,
-    #[facet(terraform::computed)]
-    id: String,
+    id: Computed<String>,
 }
 
 struct TempRuleResource {
@@ -2424,14 +2458,14 @@ impl Resource for TempRuleResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<TempRule>,
         mut planned: TempRule,
     ) -> Result<TempRule, ResourceError> {
         self.log
             .lock()
             .unwrap()
             .push(format!("create {}", planned.cidr));
-        planned.id = format!("rule-{}", planned.cidr);
+        planned.id = format!("rule-{}", planned.cidr).into();
         Ok(planned)
     }
 
@@ -2439,7 +2473,7 @@ impl Resource for TempRuleResource {
         self.log
             .lock()
             .unwrap()
-            .push(format!("delete {}", prior.id));
+            .push(format!("delete {}", prior.id.get()?));
         Ok(())
     }
 }
@@ -2547,7 +2581,11 @@ struct WidgetResource;
 impl Resource for WidgetResource {
     type Model = Widget;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: Widget) -> Result<Widget, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Widget>,
+        planned: Widget,
+    ) -> Result<Widget, ResourceError> {
         Ok(planned)
     }
 
@@ -2655,9 +2693,8 @@ async fn move_resource_state_unsupported_yields_diagnostic() {
 #[allow(dead_code)]
 struct IdentWidget {
     name: String,
-    #[facet(terraform::computed)]
     #[facet(terraform::identity)]
-    id: String,
+    id: Computed<String>,
 }
 
 struct IdentWidgetResource;
@@ -2668,11 +2705,11 @@ impl Resource for IdentWidgetResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<IdentWidget>,
         mut planned: IdentWidget,
     ) -> Result<IdentWidget, ResourceError> {
         // Fill the computed identity key.
-        planned.id = format!("widget-{}", planned.name);
+        planned.id = format!("widget-{}", planned.name).into();
         Ok(planned)
     }
 }
@@ -2785,7 +2822,8 @@ async fn plan_omits_identity_while_key_is_unknown() {
         .plan_resource_change(Request::new(tfplugin6::plan_resource_change::Request {
             type_name: "ident_widget".into(),
             prior_state: None,
-            proposed_new_state: Some(proposed),
+            proposed_new_state: Some(proposed.clone()),
+            config: Some(proposed),
             ..Default::default()
         }))
         .await
@@ -3017,9 +3055,11 @@ impl StateStore for Locker {
         })
     }
 
-    async fn validate(&self, config: LockerConfig) -> Vec<Diag> {
-        match config.prefix.as_deref() {
-            Some("bad") => vec![Diag::error("invalid prefix", "`bad` is reserved")],
+    async fn validate(config: Draft<LockerConfig>) -> Vec<Diag> {
+        match config.get::<String>("prefix") {
+            TfValue::Known(p) if p == "bad" => {
+                vec![Diag::error("invalid prefix", "`bad` is reserved")]
+            }
             _ => Vec::new(),
         }
     }
@@ -3377,8 +3417,8 @@ struct Publish;
 impl Action for Publish {
     type Config = PublishConfig;
 
-    async fn validate(&self, _ctx: &mut Ctx, config: PublishConfig) -> Vec<Diag> {
-        if config.topic.is_empty() {
+    async fn validate(_ctx: &mut Ctx, config: Draft<PublishConfig>) -> Vec<Diag> {
+        if config.get::<String>("topic") == TfValue::Known(String::new()) {
             return vec![Diag::error("topic must not be empty", "")];
         }
         Vec::new()

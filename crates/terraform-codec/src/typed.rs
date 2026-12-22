@@ -9,28 +9,54 @@
 //! - [`from_value`] builds a Rust value from a [`Value`] (e.g. decoding the
 //!   config/planned state passed to a resource).
 //!
-//! `Option<T>` maps to [`Value::Null`] when `None`. Because plain Rust types
-//! cannot represent Terraform's "unknown", [`from_value`] decodes
-//! [`Value::Unknown`] (and [`Value::Null`] for non-`Option` fields) as the
-//! type's zero/default — resource handlers fill computed fields in afterwards,
-//! so the lost distinction does not matter in practice. (A future `TfValue<T>`
-//! field wrapper can preserve it where it does.)
+//! `Option<T>` maps to [`Value::Null`] when `None`. Decoding is strict: a value a
+//! Rust type cannot represent is an error naming the attribute, never a zero
+//! value. Unknown needs [`terraform_value::Computed`] or
+//! [`terraform_value::TfValue`], null needs `Option`/`TfValue`, and an integer must
+//! fit its field's width.
 
 use std::collections::BTreeMap;
 
-use facet::{Def, Facet, Partial, Peek, ScalarType, Shape, Type as FType, UserType};
-use terraform_value::{Number, Value};
+use facet::{Def, Facet, Partial, Peek, PrimitiveType, ScalarType, Shape, Type as FType, UserType};
+use terraform_value::{wrapper_of, Number, Value, Wrapper};
 
 /// A null constant for defaulting absent struct fields.
 const NULL: Value = Value::Null;
 
-/// The type identifier of [`terraform_value::TfValue`], special-cased by the
-/// codec to preserve the known/unknown/null distinction.
-const TFVALUE: &str = "TfValue";
+/// Why a typed encode/decode failed, and at which attribute.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{}{kind}", display_path(.path))]
+pub struct TypedError {
+    /// Attribute path (names, list indices, map keys) from the root object.
+    pub path: Vec<String>,
+    /// What went wrong there.
+    pub kind: TypedErrorKind,
+}
 
-/// Errors from reflecting a Rust value into a [`Value`].
-#[derive(Debug, thiserror::Error)]
-pub enum TypedError {
+/// The cause of a [`TypedError`].
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum TypedErrorKind {
+    /// The value is unknown but the Rust type can only hold known values.
+    #[error("value is not known yet, and `{0}` cannot represent that (use `TfValue<_>`, or `Computed<_>` if the provider produces it)")]
+    Unknown(&'static str),
+
+    /// The value is null but the Rust type has no null.
+    #[error("value is null, and `{0}` cannot represent that (use `Option<_>`)")]
+    Null(&'static str),
+
+    /// The number does not fit the integer type.
+    #[error("{value} does not fit in `{ty}`")]
+    OutOfRange {
+        /// The number, as written.
+        value: String,
+        /// The Rust integer type.
+        ty: &'static str,
+    },
+
+    /// The value has a different kind than the Rust type.
+    #[error("value does not match the Rust type `{0}`")]
+    Mismatch(&'static str),
+
     /// A facet reflection operation failed.
     #[error("reflection error: {0}")]
     Reflect(String),
@@ -44,24 +70,45 @@ pub enum TypedError {
     Unsupported(&'static str),
 }
 
+impl From<TypedErrorKind> for TypedError {
+    fn from(kind: TypedErrorKind) -> Self {
+        TypedError {
+            path: Vec::new(),
+            kind,
+        }
+    }
+}
+
+impl TypedError {
+    fn within(mut self, step: impl Into<String>) -> Self {
+        self.path.insert(0, step.into());
+        self
+    }
+}
+
+fn display_path(path: &[String]) -> String {
+    if path.is_empty() {
+        String::new()
+    } else {
+        format!("`{}`: ", path.join("."))
+    }
+}
+
 /// Reflect a Rust value into a [`Value`].
 pub fn to_value<T: Facet<'static>>(value: &T) -> Result<Value, TypedError> {
     peek_to_value(Peek::new(value))
 }
 
 fn reflect<E: std::fmt::Display>(e: E) -> TypedError {
-    TypedError::Reflect(e.to_string())
+    TypedErrorKind::Reflect(e.to_string()).into()
 }
 
 /// Convert a [`Peek`] (a reflected value cursor) into a [`Value`].
 fn peek_to_value(peek: Peek<'_, '_>) -> Result<Value, TypedError> {
     let shape = peek.shape();
 
-    // `TfValue<T>` preserves the known/unknown/null trichotomy that plain types
-    // collapse: Known(inner) -> the inner value, Unknown -> Value::Unknown,
-    // Null -> Value::Null.
-    if shape.type_identifier == TFVALUE {
-        return tfvalue_to_value(peek);
+    if wrapper_of(shape).is_some() {
+        return wrapper_to_value(peek);
     }
 
     // A container-level proxy type (`#[facet(opaque, proxy = P)]`, e.g. a quotient
@@ -98,7 +145,7 @@ fn peek_to_value(peek: Peek<'_, '_>) -> Result<Value, TypedError> {
             let map = peek.into_map().map_err(reflect)?;
             let mut entries = BTreeMap::new();
             for (k, v) in map.iter() {
-                let key = k.as_str().ok_or(TypedError::NonStringKey)?.to_string();
+                let key = k.as_str().ok_or(TypedErrorKind::NonStringKey)?.to_string();
                 entries.insert(key, peek_to_value(v)?);
             }
             return Ok(Value::Map(entries));
@@ -123,19 +170,19 @@ fn peek_to_value(peek: Peek<'_, '_>) -> Result<Value, TypedError> {
             }
             Ok(Value::Object(fields))
         }
-        _ => Err(TypedError::Unsupported(shape.type_identifier)),
+        _ => Err(TypedErrorKind::Unsupported(shape.type_identifier).into()),
     }
 }
 
-/// Convert a `TfValue<T>` [`Peek`] into a [`Value`], reading its active variant.
-fn tfvalue_to_value(peek: Peek<'_, '_>) -> Result<Value, TypedError> {
+/// Convert a `TfValue<T>`/`Computed<T>` [`Peek`] by its active variant.
+fn wrapper_to_value(peek: Peek<'_, '_>) -> Result<Value, TypedError> {
     let en = peek.into_enum().map_err(reflect)?;
     match en.variant_name_active().map_err(reflect)? {
         "Known" => {
             let inner = en
                 .field(0)
                 .map_err(reflect)?
-                .ok_or(TypedError::Unsupported("TfValue::Known payload"))?;
+                .ok_or(TypedErrorKind::Unsupported("Known payload"))?;
             peek_to_value(inner)
         }
         "Unknown" => Ok(Value::Unknown),
@@ -149,7 +196,7 @@ fn scalar_to_value(peek: &Peek<'_, '_>, scalar: ScalarType) -> Result<Value, Typ
         ScalarType::Bool => Value::Bool(*peek.get::<bool>().map_err(reflect)?),
         ScalarType::Str | ScalarType::String | ScalarType::CowStr => Value::String(
             peek.as_str()
-                .ok_or(TypedError::Unsupported("string"))?
+                .ok_or(TypedErrorKind::Unsupported("string"))?
                 .to_string(),
         ),
         // Each integer width keeps its exact value (`Value::from` selects the
@@ -174,9 +221,9 @@ fn scalar_to_value(peek: &Peek<'_, '_>, scalar: ScalarType) -> Result<Value, Typ
                 .unwrap_or_else(|_| Value::from(v as f64))
         }
         ScalarType::USize => Value::from(*peek.get::<usize>().map_err(reflect)?),
-        ScalarType::Char => return Err(TypedError::Unsupported("char")),
-        ScalarType::Unit => return Err(TypedError::Unsupported("unit")),
-        _ => return Err(TypedError::Unsupported("scalar")),
+        ScalarType::Char => return Err(TypedErrorKind::Unsupported("char").into()),
+        ScalarType::Unit => return Err(TypedErrorKind::Unsupported("unit").into()),
+        _ => return Err(TypedErrorKind::Unsupported("scalar").into()),
     };
     Ok(value)
 }
@@ -228,10 +275,8 @@ fn fill<'f, const B: bool>(
     partial: Partial<'f, B>,
     value: &Value,
 ) -> Result<Partial<'f, B>, TypedError> {
-    // `TfValue<T>` decodes preserving the distinction plain types collapse:
-    // Unknown -> the `Unknown` variant, Null -> `Null`, anything else -> `Known`.
-    if partial.shape().type_identifier == TFVALUE {
-        return fill_tfvalue(partial, value);
+    if let Some((wrapper, inner)) = wrapper_of(partial.shape()) {
+        return fill_wrapper(partial, wrapper, inner, value);
     }
 
     // A container-level proxy type (`#[facet(opaque, proxy = P)]`): decode the
@@ -256,169 +301,173 @@ fn fill<'f, const B: bool>(
 }
 
 /// Drive a [`Partial`] from a [`Value`] by the partial's structural shape —
-/// the body of [`fill`] after the `TfValue`/proxy special-cases are handled.
+/// the body of [`fill`] after the wrapper/proxy special-cases are handled.
 /// Split out so the proxy path can fall through to it without re-detecting a
 /// proxy (which would loop).
 fn fill_def<'f, const B: bool>(
     partial: Partial<'f, B>,
     value: &Value,
 ) -> Result<Partial<'f, B>, TypedError> {
-    match &partial.shape().def {
-        Def::Option(_) => match value {
-            Value::Null | Value::Unknown => partial.set_default().map_err(reflect),
+    let shape = partial.shape();
+    if let Def::Option(_) = &shape.def {
+        return match value {
+            Value::Null => partial.set_default().map_err(reflect),
+            Value::Unknown => Err(TypedErrorKind::Unknown(shape.type_identifier).into()),
             inner => {
                 let partial = partial.begin_some().map_err(reflect)?;
                 let partial = fill(partial, inner)?;
                 partial.end().map_err(reflect)
             }
-        },
+        };
+    }
+    match value {
+        Value::Null => return Err(TypedErrorKind::Null(shape.type_identifier).into()),
+        Value::Unknown => return Err(TypedErrorKind::Unknown(shape.type_identifier).into()),
+        _ => {}
+    }
+    let mismatch = || TypedError::from(TypedErrorKind::Mismatch(shape.type_identifier));
+    match &shape.def {
         Def::List(_) | Def::Slice(_) | Def::Array(_) => {
             let mut partial = partial.init_list().map_err(reflect)?;
-            for item in sequence(value) {
+            for (i, item) in sequence(value).ok_or_else(mismatch)?.iter().enumerate() {
                 partial = partial.begin_list_item().map_err(reflect)?;
-                partial = fill(partial, item)?;
+                partial = fill(partial, item).map_err(|e| e.within(i.to_string()))?;
                 partial = partial.end().map_err(reflect)?;
             }
             Ok(partial)
         }
         Def::Set(_) => {
             let mut partial = partial.init_set().map_err(reflect)?;
-            for item in sequence(value) {
+            for (i, item) in sequence(value).ok_or_else(mismatch)?.iter().enumerate() {
                 partial = partial.begin_set_item().map_err(reflect)?;
-                partial = fill(partial, item)?;
+                partial = fill(partial, item).map_err(|e| e.within(i.to_string()))?;
                 partial = partial.end().map_err(reflect)?;
             }
             Ok(partial)
         }
         Def::Map(_) => {
             let mut partial = partial.init_map().map_err(reflect)?;
-            if let Some(entries) = mapping(value) {
-                for (key, v) in entries {
-                    // A real `Def::Map` (e.g. `HashMap`) is filled with key/value
-                    // frame pairs — `begin_key`/`begin_value`. `begin_object_entry`
-                    // is reserved for `Def::DynamicValue` objects and errors here.
-                    partial = partial.begin_key().map_err(reflect)?;
-                    partial = fill(partial, &Value::String(key.clone()))?;
-                    partial = partial.end().map_err(reflect)?;
-                    partial = partial.begin_value().map_err(reflect)?;
-                    partial = fill(partial, v)?;
-                    partial = partial.end().map_err(reflect)?;
-                }
+            for (key, v) in mapping(value).ok_or_else(mismatch)? {
+                // A real `Def::Map` (e.g. `HashMap`) is filled with key/value
+                // frame pairs — `begin_key`/`begin_value`. `begin_object_entry`
+                // is reserved for `Def::DynamicValue` objects and errors here.
+                partial = partial.begin_key().map_err(reflect)?;
+                partial = fill(partial, &Value::String(key.clone()))?;
+                partial = partial.end().map_err(reflect)?;
+                partial = partial.begin_value().map_err(reflect)?;
+                partial = fill(partial, v).map_err(|e| e.within(key.clone()))?;
+                partial = partial.end().map_err(reflect)?;
             }
             Ok(partial)
         }
-        _ => match &partial.shape().ty {
-            FType::User(UserType::Struct(st)) => fill_struct(partial, st.fields, value),
+        _ => match &shape.ty {
+            FType::User(UserType::Struct(st)) => {
+                fill_struct(partial, st.fields, mapping(value).ok_or_else(mismatch)?)
+            }
             _ => set_scalar(partial, value),
         },
     }
 }
 
-/// Fill a `TfValue<T>` partial, selecting the variant from the value's
-/// known/unknown/null state.
-fn fill_tfvalue<'f, const B: bool>(
+/// Fill a `TfValue<T>`/`Computed<T>` partial, selecting the variant from the
+/// value. `Computed` has no null of its own: null reaches an inner type that can
+/// hold it (`Computed<Option<T>>`) and otherwise means "not produced yet", which is
+/// how config and freshly imported state spell an unset computed attribute.
+fn fill_wrapper<'f, const B: bool>(
     partial: Partial<'f, B>,
+    wrapper: Wrapper,
+    inner: &'static Shape,
     value: &Value,
 ) -> Result<Partial<'f, B>, TypedError> {
-    match value {
-        Value::Unknown => partial.select_variant_named("Unknown").map_err(reflect),
-        Value::Null => partial.select_variant_named("Null").map_err(reflect),
-        inner => {
-            let partial = partial.select_variant_named("Known").map_err(reflect)?;
-            let partial = partial.begin_nth_field(0).map_err(reflect)?;
-            let partial = fill(partial, inner)?;
-            partial.end().map_err(reflect)
-        }
+    let variant = match (wrapper, value) {
+        (_, Value::Unknown) => "Unknown",
+        (Wrapper::TfValue, Value::Null) => "Null",
+        (Wrapper::Computed, Value::Null) if !matches!(inner.def, Def::Option(_)) => "Unknown",
+        _ => "Known",
+    };
+    let partial = partial.select_variant_named(variant).map_err(reflect)?;
+    if variant != "Known" {
+        return Ok(partial);
     }
+    let partial = partial.begin_nth_field(0).map_err(reflect)?;
+    let partial = fill(partial, value)?;
+    partial.end().map_err(reflect)
 }
 
-/// Fill a struct's fields by index, defaulting absent/null fields.
+/// Fill a struct's fields by name; an absent attribute reads as null.
 fn fill_struct<'f, const B: bool>(
-    partial: Partial<'f, B>,
+    mut partial: Partial<'f, B>,
     fields: &'static [facet::Field],
-    value: &Value,
+    object: &BTreeMap<String, Value>,
 ) -> Result<Partial<'f, B>, TypedError> {
-    let object = mapping(value);
-    let mut partial = partial;
     for (index, field) in fields.iter().enumerate() {
         let key = field.rename.unwrap_or(field.name);
-        let field_value = object.and_then(|m| m.get(key)).unwrap_or(&NULL);
+        let field_value = object.get(key).unwrap_or(&NULL);
         partial = partial.begin_nth_field(index).map_err(reflect)?;
-        partial = fill(partial, field_value)?;
+        partial = fill(partial, field_value).map_err(|e| e.within(key))?;
         partial = partial.end().map_err(reflect)?;
     }
     Ok(partial)
 }
 
-/// Set a scalar field, coercing [`Value::Null`]/[`Value::Unknown`] to the type's
-/// zero value.
+/// Set a scalar field from a known, non-null value of the matching kind.
 fn set_scalar<'f, const B: bool>(
     partial: Partial<'f, B>,
     value: &Value,
 ) -> Result<Partial<'f, B>, TypedError> {
     let shape = partial.shape();
-    if shape.is_type::<String>() {
-        partial.set(as_string(value)).map_err(reflect)
-    } else if shape.is_type::<bool>() {
-        partial.set(as_bool(value)).map_err(reflect)
-    } else if shape.is_type::<f64>() {
-        partial
-            .set(as_number(value).to_f64_lossy())
-            .map_err(reflect)
-    } else if shape.is_type::<f32>() {
-        partial
-            .set(as_number(value).to_f64_lossy() as f32)
-            .map_err(reflect)
-    } else if shape.is_type::<i64>() {
-        partial
-            .set(as_number(value).to_i64_lossy())
-            .map_err(reflect)
-    } else if shape.is_type::<i32>() {
-        partial
-            .set(as_number(value).to_i64_lossy() as i32)
-            .map_err(reflect)
-    } else if shape.is_type::<i16>() {
-        partial
-            .set(as_number(value).to_i64_lossy() as i16)
-            .map_err(reflect)
-    } else if shape.is_type::<i8>() {
-        partial
-            .set(as_number(value).to_i64_lossy() as i8)
-            .map_err(reflect)
-    } else if shape.is_type::<isize>() {
-        partial
-            .set(as_number(value).to_i64_lossy() as isize)
-            .map_err(reflect)
-    } else if shape.is_type::<u64>() {
-        partial
-            .set(as_number(value).to_u64_lossy())
-            .map_err(reflect)
-    } else if shape.is_type::<u32>() {
-        partial
-            .set(as_number(value).to_u64_lossy() as u32)
-            .map_err(reflect)
-    } else if shape.is_type::<u16>() {
-        partial
-            .set(as_number(value).to_u64_lossy() as u16)
-            .map_err(reflect)
-    } else if shape.is_type::<u8>() {
-        partial
-            .set(as_number(value).to_u64_lossy() as u8)
-            .map_err(reflect)
-    } else if shape.is_type::<usize>() {
-        partial
-            .set(as_number(value).to_u64_lossy() as usize)
-            .map_err(reflect)
-    } else {
-        Err(TypedError::Unsupported(shape.type_identifier))
+    macro_rules! integers {
+        ($n:expr, $($t:ty),*) => {
+            $(if shape.is_type::<$t>() {
+                let fits = $n.as_integral().and_then(|i| <$t>::try_from(i).ok());
+                return match fits {
+                    Some(i) => partial.set(i).map_err(reflect),
+                    None => Err(TypedErrorKind::OutOfRange {
+                        value: match $n {
+                            Number::I64(i) => i.to_string(),
+                            Number::U64(u) => u.to_string(),
+                            Number::F64(f) => f.to_string(),
+                        },
+                        ty: shape.type_identifier,
+                    }
+                    .into()),
+                };
+            })*
+        };
     }
+    match value {
+        Value::String(s) if shape.is_type::<String>() => {
+            return partial.set(s.clone()).map_err(reflect)
+        }
+        Value::Bool(b) if shape.is_type::<bool>() => return partial.set(*b).map_err(reflect),
+        Value::Number(n) => {
+            if shape.is_type::<f64>() {
+                return partial.set(n.to_f64_lossy()).map_err(reflect);
+            }
+            if shape.is_type::<f32>() {
+                return partial.set(n.to_f64_lossy() as f32).map_err(reflect);
+            }
+            integers!(n, i64, i32, i16, i8, isize, i128, u64, u32, u16, u8, usize, u128);
+        }
+        _ => {}
+    }
+    let supported = shape.is_type::<String>()
+        || matches!(
+            &shape.ty,
+            FType::Primitive(PrimitiveType::Boolean | PrimitiveType::Numeric(_))
+        );
+    Err(if supported {
+        TypedErrorKind::Mismatch(shape.type_identifier).into()
+    } else {
+        TypedErrorKind::Unsupported(shape.type_identifier).into()
+    })
 }
 
-/// Sequence elements of a list/set/tuple value (empty for anything else).
-fn sequence(value: &Value) -> &[Value] {
+/// Sequence elements of a list/set/tuple value, if it is one.
+fn sequence(value: &Value) -> Option<&[Value]> {
     match value {
-        Value::List(items) | Value::Set(items) | Value::Tuple(items) => items,
-        _ => &[],
+        Value::List(items) | Value::Set(items) | Value::Tuple(items) => Some(items),
+        _ => None,
     }
 }
 
@@ -427,24 +476,6 @@ fn mapping(value: &Value) -> Option<&BTreeMap<String, Value>> {
     match value {
         Value::Map(entries) | Value::Object(entries) => Some(entries),
         _ => None,
-    }
-}
-
-fn as_string(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-fn as_bool(value: &Value) -> bool {
-    matches!(value, Value::Bool(true))
-}
-
-fn as_number(value: &Value) -> Number {
-    match value {
-        Value::Number(n) => *n,
-        _ => Number::I64(0),
     }
 }
 
@@ -588,15 +619,26 @@ mod tests {
         );
     }
 
+    /// The single-field error a decode of `{field: value}` produces.
+    fn decode_err<T: Facet<'static>>(field: &str, value: Value) -> TypedError {
+        let obj = BTreeMap::from([(field.to_string(), value)]);
+        match from_value::<T>(&Value::Object(obj)) {
+            Ok(_) => panic!("decode should fail"),
+            Err(e) => e,
+        }
+    }
+
     #[test]
-    fn decodes_absent_map_as_empty_or_none() {
-        // A null map field decodes to empty (bare) / None (optional).
+    fn null_needs_an_option() {
         let mut obj = BTreeMap::new();
-        obj.insert("tags".to_string(), Value::Null);
+        obj.insert("tags".to_string(), Value::Map(BTreeMap::new()));
         obj.insert("labels".to_string(), Value::Null);
         let decoded: WithMaps = from_value(&Value::Object(obj)).expect("decode");
-        assert!(decoded.tags.is_empty());
         assert_eq!(decoded.labels, None);
+
+        let err = decode_err::<WithMaps>("tags", Value::Null);
+        assert_eq!(err.path, ["tags"]);
+        assert!(matches!(err.kind, TypedErrorKind::Null(_)), "{err}");
     }
 
     #[test]
@@ -628,25 +670,86 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_decodes_as_zero_value() {
-        // A computed field arriving unknown in a planned state decodes to the
-        // type's zero; the handler fills it in afterwards.
-        let mut obj = BTreeMap::new();
-        obj.insert("name".to_string(), Value::String("x".into()));
-        obj.insert("count".to_string(), Value::Unknown);
-        obj.insert("ratio".to_string(), Value::Unknown);
-        obj.insert("enabled".to_string(), Value::Unknown);
-        obj.insert("items".to_string(), Value::Unknown);
-        obj.insert("maybe".to_string(), Value::Unknown);
-        obj.insert("nope".to_string(), Value::Null);
+    #[derive(Facet, Debug, PartialEq)]
+    struct Narrow {
+        port: u16,
+    }
 
-        let decoded: Decoded = from_value(&Value::Object(obj)).expect("decode");
-        assert_eq!(decoded.count, 0);
-        assert_eq!(decoded.ratio, 0.0);
-        assert!(!decoded.enabled);
-        assert!(decoded.items.is_empty());
-        assert_eq!(decoded.maybe, None);
+    #[test]
+    fn plain_types_reject_unknown_instead_of_reading_zero() {
+        #[derive(Facet)]
+        struct Opt {
+            #[allow(dead_code)]
+            maybe: Option<String>,
+        }
+        let err = decode_err::<Narrow>("port", Value::Unknown);
+        assert_eq!(err.path, ["port"]);
+        assert!(matches!(err.kind, TypedErrorKind::Unknown(_)), "{err}");
+        let err = decode_err::<Opt>("maybe", Value::Unknown);
+        assert!(matches!(err.kind, TypedErrorKind::Unknown(_)), "{err}");
+    }
+
+    #[test]
+    fn integers_must_fit_their_field() {
+        for bad in [Value::from(70_000i64), Value::from(-1i64), Value::from(1.5)] {
+            let err = decode_err::<Narrow>("port", bad);
+            assert!(
+                matches!(err.kind, TypedErrorKind::OutOfRange { .. }),
+                "{err}"
+            );
+        }
+        let obj = BTreeMap::from([("port".to_string(), Value::from(65_535i64))]);
+        let ok: Narrow = from_value(&Value::Object(obj)).unwrap();
+        assert_eq!(ok.port, 65_535);
+    }
+
+    #[test]
+    fn computed_tracks_whether_the_provider_produced_it() {
+        use terraform_value::Computed;
+        #[derive(Facet, Debug, PartialEq)]
+        struct M {
+            id: Computed<String>,
+            note: Computed<Option<String>>,
+        }
+        let decode = |v: Value| {
+            let obj = BTreeMap::from([("id".to_string(), v.clone()), ("note".to_string(), v)]);
+            from_value::<M>(&Value::Object(obj)).unwrap()
+        };
+        let m = decode(Value::Unknown);
+        assert!(m.id.is_unknown() && m.note.is_unknown());
+        // Null is a real value only for a type that has one.
+        let m = decode(Value::Null);
+        assert!(m.id.is_unknown());
+        assert_eq!(m.note, Computed::Known(None));
+        let m = decode(Value::String("x".into()));
+        assert_eq!(m.id, Computed::Known("x".into()));
+        assert_eq!(m.note, Computed::Known(Some("x".into())));
+
+        let Value::Object(out) = to_value(&M {
+            id: Computed::Unknown,
+            note: None.into(),
+        })
+        .unwrap() else {
+            panic!("expected object");
+        };
+        assert_eq!(out["id"], Value::Unknown);
+        assert_eq!(out["note"], Value::Null);
+    }
+
+    #[test]
+    fn an_authors_own_type_named_computed_is_not_special() {
+        #[derive(Facet, Debug, PartialEq)]
+        struct Computed {
+            total: i64,
+        }
+        #[derive(Facet, Debug, PartialEq)]
+        struct M {
+            stats: Computed,
+        }
+        let m = M {
+            stats: Computed { total: 3 },
+        };
+        assert_eq!(from_value::<M>(&to_value(&m).unwrap()).unwrap(), m);
     }
 
     #[derive(Facet, Debug, PartialEq)]

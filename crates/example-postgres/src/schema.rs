@@ -5,7 +5,7 @@ use std::sync::Arc;
 use deadpool_postgres::Object;
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, Ctx, Resource, ResourceError};
+use terraform_runtime::{async_trait, Computed, Ctx, Resource, ResourceCtx, ResourceError};
 
 use crate::config::Pg;
 use crate::sql::{quote_ident, res_err};
@@ -25,8 +25,7 @@ pub struct SchemaModel {
     pub owner: Option<String>,
 
     /// The schema's catalog OID. Computed.
-    #[facet(terraform::computed)]
-    pub oid: i64,
+    pub oid: Computed<i64>,
 }
 
 /// Read `(oid, owner)` for a schema by name. `None` if it does not exist.
@@ -57,7 +56,7 @@ impl SchemaResource {
                     format!("{:?} not found after write", model.name),
                 )
             })?;
-        model.oid = oid;
+        model.oid = oid.into();
         Ok(())
     }
 }
@@ -68,7 +67,7 @@ impl Resource for SchemaResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<SchemaModel>,
         mut planned: SchemaModel,
     ) -> Result<SchemaModel, ResourceError> {
         let db = self.pg.get().await.map_err(|e| res_err("connect", e))?;
@@ -79,13 +78,15 @@ impl Resource for SchemaResource {
         db.batch_execute(&sql)
             .await
             .map_err(|e| res_err("failed to create schema", e))?;
+        // It exists now, even if reading it back fails.
+        ctx.checkpoint(&planned);
         self.refresh(&db, &mut planned).await?;
         Ok(planned)
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<SchemaModel>,
         mut planned: SchemaModel,
         prior: SchemaModel,
     ) -> Result<SchemaModel, ResourceError> {
@@ -117,7 +118,7 @@ impl Resource for SchemaResource {
         {
             // Preserve the configured `owner`; only the computed `oid` refreshes.
             Some((oid, _owner)) => {
-                current.oid = oid;
+                current.oid = oid.into();
                 Ok(Some(current))
             }
             None => Ok(None),
@@ -146,7 +147,7 @@ impl Resource for SchemaResource {
         Ok(SchemaModel {
             name: id,
             owner: Some(owner),
-            oid,
+            oid: oid.into(),
         })
     }
 }

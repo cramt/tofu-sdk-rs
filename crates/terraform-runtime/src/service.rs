@@ -11,13 +11,14 @@
 //! (`ValidateStateStoreConfig`/`ConfigureStateStore`, `ReadStateBytes`/
 //! `WriteStateBytes`, `LockState`/`UnlockState`, `GetStates`/`DeleteState`) by
 //! dispatching to the registered handlers through the value codec. RPCs for
-//! features the SDK does not yet support (actions) still return `Unimplemented`.
+//! features the SDK does not yet support still return `Unimplemented`.
 
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use terraform_codec::{decode_json, decode_json_value, decode_msgpack, encode_msgpack, CodecError};
+use terraform_ir::Block;
 use terraform_tfplugin6::{
     emit_functions, emit_identity_schemas, emit_metadata, emit_provider_schema, tfplugin6,
 };
@@ -27,9 +28,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::codegen::tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
-use crate::builder::Provider;
+use crate::builder::{BoxFuture, Kind, Provider};
 use crate::ctx::{with_ctx, Ctx, CtxOutputs};
-use crate::plan::plan;
+use crate::plan::{apply_defaults, apply_modifications, keep_prior, plan};
 use crate::resource::{Diag, Diagnostics, Severity};
 use crate::state_store::DynStateBackend;
 
@@ -201,6 +202,27 @@ impl ProviderService {
         with_ctx(ctx, self.catch_diags(op, fut)).await
     }
 
+    /// Validate a decoded config. A typed handler's validation is known from
+    /// registration on; a dynamic one validates through `handler`, which may not
+    /// exist before `ConfigureProvider`.
+    async fn validate(
+        &self,
+        kind: Kind,
+        name: &str,
+        config: Value,
+        handler: impl FnOnce(Value) -> Option<BoxFuture<Diagnostics>>,
+    ) -> Vec<tfplugin6::Diagnostic> {
+        let validation = match self.provider.validator(kind, name) {
+            Some(validate) => Some(validate(config)),
+            None => handler(config),
+        };
+        let Some(validation) = validation else {
+            return Vec::new();
+        };
+        let (diags, outs) = self.run_diags("validate", validation).await;
+        diags_with_warnings(diags, outs)
+    }
+
     /// Scope the cancellation token around `fut` and turn a handler panic into an
     /// error diagnostic.
     async fn catch<T>(
@@ -300,8 +322,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
         tracing::debug!("ConfigureProvider");
 
-        let ty = self.provider.provider_config_ty();
-        let config = match decode_dynamic(&req.config, &ty) {
+        let config = match decode_config(&req.config, self.provider.provider_block()) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -325,8 +346,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         use tfplugin6::validate_provider_config::Response as Resp;
         let req = request.into_inner();
 
-        let ty = self.provider.provider_config_ty();
-        let config = match decode_dynamic(&req.config, &ty) {
+        let config = match decode_config(&req.config, self.provider.provider_block()) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -345,32 +365,24 @@ impl tfplugin6::provider_server::Provider for ProviderService {
     ) -> Result<Response<tfplugin6::validate_resource_config::Response>, Status> {
         use tfplugin6::validate_resource_config::Response as Resp;
         let req = request.into_inner();
+        let name = req.type_name;
 
-        let Some(ty) = self.provider.resource_cty(&req.type_name) else {
+        let Some(block) = self.provider.resource_block(&name) else {
             return Ok(Response::new(Resp {
-                diagnostics: unknown_resource(&req.type_name),
+                diagnostics: unknown_resource(&name),
             }));
         };
-        // ValidateResourceConfig runs before ConfigureProvider, so a meta-backed
-        // handler may not exist yet. The resource is still known (it's in the
-        // schema), so skip validation rather than erroring.
-        let Some(handler) = self.provider.resource_handler(&req.type_name) else {
-            return Ok(Response::new(Resp::default()));
-        };
-        let config = match decode_dynamic(&req.config, &ty) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Response::new(Resp {
-                    diagnostics: error_diag("failed to decode config", e.to_string()),
-                }))
+        let diagnostics = match decode_config(&req.config, block) {
+            Ok(config) => {
+                self.validate(Kind::Resource, &name, config, |config| {
+                    let handler = self.provider.resource_handler(&name)?;
+                    Some(Box::pin(async move { handler.validate(config).await }))
+                })
+                .await
             }
+            Err(e) => error_diag("failed to decode config", e.to_string()),
         };
-        let (diags, outs) = self
-            .run_diags("validate resource config", handler.validate(config))
-            .await;
-        Ok(Response::new(Resp {
-            diagnostics: diags_with_warnings(diags, outs),
-        }))
+        Ok(Response::new(Resp { diagnostics }))
     }
 
     async fn validate_data_resource_config(
@@ -379,31 +391,24 @@ impl tfplugin6::provider_server::Provider for ProviderService {
     ) -> Result<Response<tfplugin6::validate_data_resource_config::Response>, Status> {
         use tfplugin6::validate_data_resource_config::Response as Resp;
         let req = request.into_inner();
+        let name = req.type_name;
 
-        let Some(ty) = self.provider.data_source_cty(&req.type_name) else {
+        let Some(block) = self.provider.data_source_block(&name) else {
             return Ok(Response::new(Resp {
-                diagnostics: unknown_data_source(&req.type_name),
+                diagnostics: unknown_data_source(&name),
             }));
         };
-        // As with resources, the handler may not be built yet (runs before
-        // ConfigureProvider); skip validation rather than erroring.
-        let Some(handler) = self.provider.data_source_handler(&req.type_name) else {
-            return Ok(Response::new(Resp::default()));
-        };
-        let config = match decode_dynamic(&req.config, &ty) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Response::new(Resp {
-                    diagnostics: error_diag("failed to decode config", e.to_string()),
-                }))
+        let diagnostics = match decode_config(&req.config, block) {
+            Ok(config) => {
+                self.validate(Kind::DataSource, &name, config, |config| {
+                    let handler = self.provider.data_source_handler(&name)?;
+                    Some(Box::pin(async move { handler.validate(config).await }))
+                })
+                .await
             }
+            Err(e) => error_diag("failed to decode config", e.to_string()),
         };
-        let (diags, outs) = self
-            .run_diags("validate data source config", handler.validate(config))
-            .await;
-        Ok(Response::new(Resp {
-            diagnostics: diags_with_warnings(diags, outs),
-        }))
+        Ok(Response::new(Resp { diagnostics }))
     }
 
     // --- Resource lifecycle ------------------------------------------------
@@ -416,7 +421,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
 
         let (Some(ty), Some(current_version)) = (
-            self.provider.resource_cty(&req.type_name),
+            self.provider
+                .resource_block(&req.type_name)
+                .map(Block::cty_type),
             self.provider.resource_version(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -489,7 +496,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             }
         };
 
-        match upgraded.and_then(|v| encode_dynamic(&v, &ty).map_err(|e| e.to_string())) {
+        match upgraded
+            .and_then(|v| encode_dynamic(&v.unknowns_to_null(), &ty).map_err(|e| e.to_string()))
+        {
             Ok(dv) => Ok(Response::new(Resp {
                 upgraded_state: Some(dv),
                 diagnostics: pb_diagnostics(warnings),
@@ -514,7 +523,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         tracing::debug!(type_name = %req.type_name, "PlanResourceChange");
 
         let (Some(ty), Some(block)) = (
-            self.provider.resource_cty(&req.type_name),
+            self.provider
+                .resource_block(&req.type_name)
+                .map(Block::cty_type),
             self.provider.resource_block(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -532,7 +543,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 }))
             }
         };
-        let proposed = match decode_dynamic(&req.proposed_new_state, &ty) {
+        let mut proposed = match decode_dynamic(&req.proposed_new_state, &ty) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -542,32 +553,39 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             }
         };
 
-        // Semantic-equality diff suppression (roadmap 3.6): for a quotient-typed
-        // attribute, rewrite a proposed value that is semantically equal to prior
-        // back to the prior value, so the mechanical plan below sees no change and
-        // emits neither a spurious diff nor a spurious replacement. A no-op unless
-        // the resource declares quotient attributes (`Resource::semantic_equality`).
-        //
-        // Uses its own `resource_handler` lookup (the later `modify_plan` block
-        // fetches the same handler again — two cheap map lookups, never divergent,
-        // since the handler map is only written at configure). Like `modify_plan`,
-        // this is skipped for a meta-backed resource until after ConfigureProvider
-        // (no handler yet); eager resources are always present. In the standard
-        // workflow configure precedes plan, so this gap only affects a pre-configure
-        // partial plan — acceptable for the spike.
-        let mut proposed = proposed;
-        if let Some(handler) = self.provider.resource_handler(&req.type_name) {
+        let mut config = match decode_dynamic(&req.config, &ty) {
+            Ok(Value::Null) if !proposed.is_null() => {
+                return Ok(Response::new(Resp {
+                    diagnostics: error_diag("plan request carries no config", ""),
+                    ..Default::default()
+                }))
+            }
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Response::new(Resp {
+                    diagnostics: error_diag("failed to decode config", e.to_string()),
+                    ..Default::default()
+                }))
+            }
+        };
+
+        // A meta-backed handler exists only after ConfigureProvider, which precedes
+        // planning in every real workflow.
+        let handler = self.provider.resource_handler(&req.type_name);
+
+        // Semantic-equality diff suppression: put a proposed value that is
+        // semantically equal to prior back to the prior spelling, so the planner
+        // sees no change. A no-op unless the model has quotient fields.
+        if let Some(handler) = &handler {
             crate::normalize::keep_prior(&prior, &mut proposed, &handler.semantic_equality());
         }
 
-        let mut plan = plan(&prior, proposed, block);
+        let mut plan = plan(&prior, proposed.clone(), &config, block.fields());
 
-        // Author plan modification: adjust the mechanical plan (force-replace by
-        // rule, mark computed-by-rule unknown). Skipped when no handler is built
-        // yet (a meta-backed handler exists only after ConfigureProvider).
+        // Author plan modification. A destroy has no planned object to adjust.
         let mut warnings: Diagnostics = Vec::new();
-        let mut planned_private = req.planned_private;
-        if let Some(handler) = self.provider.resource_handler(&req.type_name) {
+        let mut planned_private = req.prior_private;
+        if let Some(handler) = handler.filter(|_| !plan.planned.is_null()) {
             let (outcome, outs) = self
                 .run(
                     "modify_plan",
@@ -577,14 +595,13 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 .await;
             match outcome {
                 Ok(mods) => {
-                    crate::plan::apply_modifications(&mut plan, mods, &prior);
-                    let CtxOutputs {
-                        warnings: w,
-                        private_out,
-                        ..
-                    } = outs;
-                    warnings = w;
-                    if let Some(p) = private_out {
+                    if !mods.keep_prior.is_empty() {
+                        keep_prior(&mods.keep_prior, &prior, &mut proposed, &mut config);
+                        plan = crate::plan::plan(&prior, proposed, &config, block.fields());
+                    }
+                    apply_modifications(&mut plan, &mods);
+                    warnings = outs.warnings;
+                    if let Some(p) = outs.private_out {
                         planned_private = p;
                     }
                 }
@@ -631,7 +648,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         tracing::debug!(type_name = %req.type_name, "ReadResource");
 
         let (Some(ty), Some(block), Some(handler)) = (
-            self.provider.resource_cty(&req.type_name),
+            self.provider
+                .resource_block(&req.type_name)
+                .map(Block::cty_type),
             self.provider.resource_block(&req.type_name),
             self.provider.resource_handler(&req.type_name),
         ) else {
@@ -660,7 +679,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             )
             .await;
         let mut new_value = match outcome {
-            Ok(Some(v)) => v,
+            // Null is how state spells a computed value that does not exist (yet).
+            Ok(Some(v)) => v.unknowns_to_null(),
             Ok(None) => Value::Null, // resource is gone
             Err(diags) => {
                 return Ok(Response::new(Resp {
@@ -671,7 +691,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         };
         // Write-only inputs are never persisted: keep them null in refreshed
         // state even if a handler re-populated them.
-        crate::write_only::strip(&mut new_value, block);
+        crate::write_only::strip(&mut new_value, block.fields());
         let new_identity = self
             .provider
             .resource_identity(&req.type_name)
@@ -700,7 +720,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
 
         let (Some(ty), Some(block), Some(handler)) = (
-            self.provider.resource_cty(&req.type_name),
+            self.provider
+                .resource_block(&req.type_name)
+                .map(Block::cty_type),
             self.provider.resource_block(&req.type_name),
             self.provider.resource_handler(&req.type_name),
         ) else {
@@ -733,7 +755,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         // arrives in the apply-time config. Merge it into the planned value so a
         // create/update handler sees it (it is stripped back out of the result
         // before the new state is persisted).
-        if crate::write_only::block_has(block) && !planned.is_null() {
+        if crate::write_only::declared(block.fields()) && !planned.is_null() {
             let config = match decode_dynamic(&req.config, &ty) {
                 Ok(v) => v,
                 Err(e) => {
@@ -743,7 +765,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                     }))
                 }
             };
-            crate::write_only::merge_from_config(&mut planned, &config, block);
+            crate::write_only::merge_from_config(&mut planned, &config, block.fields());
         }
 
         // null planned => destroy; null prior => create; otherwise update.
@@ -786,36 +808,35 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .await
         };
 
-        match outcome {
-            Ok(mut new_value) => {
-                // Never persist write-only inputs to state.
-                crate::write_only::strip(&mut new_value, block);
-                let new_identity = self
-                    .provider
-                    .resource_identity(&req.type_name)
-                    .and_then(|identity| known_identity_data(&new_value, identity));
-                respond_state(
-                    &new_value,
-                    &ty,
-                    req.planned_private,
-                    outs,
-                    |new_state, private, diagnostics| Resp {
-                        new_state,
-                        private,
-                        diagnostics,
-                        new_identity,
-                        ..Default::default()
-                    },
-                )
-            }
-            Err(diags) => Ok(Response::new(Resp {
-                // On failure, keep the prior state so Terraform does not record a
-                // partially-applied resource.
-                new_state: encode_dynamic(&prior, &ty).ok(),
-                diagnostics: diags_with_warnings(diags, outs),
-                ..Default::default()
-            })),
-        }
+        // The state to record, plus what went wrong. A failure still records state:
+        // whatever the handler checkpointed, else the prior one. Dropping it would
+        // make Terraform forget an object that exists.
+        let (mut new_state, mut diags) = match outcome {
+            Ok(value) => match value.first_unknown() {
+                None => (value, Vec::new()),
+                Some(path) => (value.unknowns_to_null(), vec![left_unknown(path)]),
+            },
+            Err(diags) => (outs.checkpoint.unwrap_or(prior), diags),
+        };
+        diags.extend(outs.warnings);
+        crate::write_only::strip(&mut new_state, block.fields());
+        let new_identity = self
+            .provider
+            .resource_identity(&req.type_name)
+            .and_then(|identity| known_identity_data(&new_state, identity));
+        let mut diagnostics = pb_diagnostics(diags);
+        let new_state = encode_dynamic(&new_state, &ty)
+            .map_err(|e| {
+                diagnostics.extend(error_diag("failed to encode new state", e.to_string()))
+            })
+            .ok();
+        Ok(Response::new(Resp {
+            new_state,
+            private: outs.private_out.unwrap_or(req.planned_private),
+            diagnostics,
+            new_identity,
+            ..Default::default()
+        }))
     }
 
     async fn read_data_source(
@@ -826,8 +847,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
         tracing::debug!(type_name = %req.type_name, "ReadDataSource");
 
-        let (Some(ty), Some(handler)) = (
-            self.provider.data_source_cty(&req.type_name),
+        let (Some(block), Some(handler)) = (
+            self.provider.data_source_block(&req.type_name),
             self.provider.data_source_handler(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -836,7 +857,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             }));
         };
 
-        let config = match decode_dynamic(&req.config, &ty) {
+        let ty = block.cty_type();
+        let config = match decode_config(&req.config, block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -850,7 +872,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .run("read data source", Vec::new(), handler.read(config))
             .await;
         match outcome {
-            Ok(state) => match encode_dynamic(&state, &ty) {
+            Ok(state) => match encode_complete(&state, &ty) {
                 Ok(dv) => Ok(Response::new(Resp {
                     state: Some(dv),
                     diagnostics: pb_diagnostics(outs.warnings),
@@ -858,10 +880,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 })),
                 Err(e) => {
                     let mut diagnostics = pb_diagnostics(outs.warnings);
-                    diagnostics.extend(error_diag(
-                        "failed to encode data source state",
-                        e.to_string(),
-                    ));
+                    diagnostics.extend(e);
                     Ok(Response::new(Resp {
                         diagnostics,
                         ..Default::default()
@@ -883,32 +902,24 @@ impl tfplugin6::provider_server::Provider for ProviderService {
     ) -> Result<Response<tfplugin6::validate_ephemeral_resource_config::Response>, Status> {
         use tfplugin6::validate_ephemeral_resource_config::Response as Resp;
         let req = request.into_inner();
+        let name = req.type_name;
 
-        let Some(ty) = self.provider.ephemeral_cty(&req.type_name) else {
+        let Some(block) = self.provider.ephemeral_block(&name) else {
             return Ok(Response::new(Resp {
-                diagnostics: unknown_ephemeral(&req.type_name),
+                diagnostics: unknown_ephemeral(&name),
             }));
         };
-        // Like resources/data sources, the handler may not be built yet (this runs
-        // before ConfigureProvider); the type is still known, so skip rather than
-        // error.
-        let Some(handler) = self.provider.ephemeral_handler(&req.type_name) else {
-            return Ok(Response::new(Resp::default()));
-        };
-        let config = match decode_dynamic(&req.config, &ty) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Response::new(Resp {
-                    diagnostics: error_diag("failed to decode config", e.to_string()),
-                }))
+        let diagnostics = match decode_config(&req.config, block) {
+            Ok(config) => {
+                self.validate(Kind::Ephemeral, &name, config, |config| {
+                    let handler = self.provider.ephemeral_handler(&name)?;
+                    Some(Box::pin(async move { handler.validate(config).await }))
+                })
+                .await
             }
+            Err(e) => error_diag("failed to decode config", e.to_string()),
         };
-        let (diags, outs) = self
-            .run_diags("validate ephemeral config", handler.validate(config))
-            .await;
-        Ok(Response::new(Resp {
-            diagnostics: diags_with_warnings(diags, outs),
-        }))
+        Ok(Response::new(Resp { diagnostics }))
     }
 
     async fn open_ephemeral_resource(
@@ -919,8 +930,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
         tracing::debug!(type_name = %req.type_name, "OpenEphemeralResource");
 
-        let (Some(ty), Some(handler)) = (
-            self.provider.ephemeral_cty(&req.type_name),
+        let (Some(block), Some(handler)) = (
+            self.provider.ephemeral_block(&req.type_name),
             self.provider.ephemeral_handler(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -929,7 +940,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             }));
         };
 
-        let config = match decode_dynamic(&req.config, &ty) {
+        let ty = block.cty_type();
+        let config = match decode_config(&req.config, block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -945,7 +957,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .await;
         let renew_at = outs.renew_at.map(to_timestamp);
         match outcome {
-            Ok(result) => match encode_dynamic(&result, &ty) {
+            Ok(result) => match encode_complete(&result, &ty) {
                 Ok(dv) => Ok(Response::new(Resp {
                     result: Some(dv),
                     private: outs.private_out,
@@ -955,10 +967,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 })),
                 Err(e) => {
                     let mut diagnostics = pb_diagnostics(outs.warnings);
-                    diagnostics.extend(error_diag(
-                        "failed to encode ephemeral result",
-                        e.to_string(),
-                    ));
+                    diagnostics.extend(e);
                     Ok(Response::new(Resp {
                         diagnostics,
                         ..Default::default()
@@ -1042,7 +1051,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         tracing::debug!(type_name = %req.type_name, id = %req.id, "ImportResourceState");
 
         let (Some(ty), Some(handler)) = (
-            self.provider.resource_cty(&req.type_name),
+            self.provider
+                .resource_block(&req.type_name)
+                .map(Block::cty_type),
             self.provider.resource_handler(&req.type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -1057,7 +1068,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             .run("import resource state", Vec::new(), handler.import(req.id))
             .await;
         match outcome {
-            Ok(state) => match encode_dynamic(&state, &ty) {
+            // Computed fields the handler left unknown are filled by the refresh.
+            Ok(state) => match encode_dynamic(&state.clone().unknowns_to_null(), &ty) {
                 Ok(dv) => {
                     let identity = self
                         .provider
@@ -1068,7 +1080,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                             type_name: req.type_name,
                             state: Some(dv),
                             identity,
-                            ..Default::default()
+                            private: outs.private_out.unwrap_or_default(),
                         }],
                         diagnostics: pb_diagnostics(outs.warnings),
                         ..Default::default()
@@ -1104,7 +1116,9 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         );
 
         let (Some(ty), Some(handler)) = (
-            self.provider.resource_cty(&req.target_type_name),
+            self.provider
+                .resource_block(&req.target_type_name)
+                .map(Block::cty_type),
             self.provider.resource_handler(&req.target_type_name),
         ) else {
             return Ok(Response::new(Resp {
@@ -1154,7 +1168,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             )
             .await;
         match outcome {
-            Ok(target) => match encode_dynamic(&target, &ty) {
+            Ok(target) => match encode_dynamic(&target.unknowns_to_null(), &ty) {
                 Ok(dv) => Ok(Response::new(Resp {
                     target_state: Some(dv),
                     target_private: outs.private_out.unwrap_or(req.source_private),
@@ -1256,30 +1270,24 @@ impl tfplugin6::provider_server::Provider for ProviderService {
     ) -> Result<Response<tfplugin6::validate_action_config::Response>, Status> {
         use tfplugin6::validate_action_config::Response as Resp;
         let req = request.into_inner();
-        tracing::debug!(type_name = %req.type_name, "ValidateActionConfig");
+        let name = req.type_name;
 
-        let (Some(ty), Some(handler)) = (
-            self.provider.action_cty(&req.type_name),
-            self.provider.action_handler(&req.type_name),
-        ) else {
+        let Some(block) = self.provider.action_block(&name) else {
             return Ok(Response::new(Resp {
-                diagnostics: unknown_action(&req.type_name),
+                diagnostics: unknown_action(&name),
             }));
         };
-        let config = match decode_dynamic(&req.config, &ty) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Response::new(Resp {
-                    diagnostics: error_diag("failed to decode action config", e.to_string()),
-                }))
+        let diagnostics = match decode_config(&req.config, block) {
+            Ok(config) => {
+                self.validate(Kind::Action, &name, config, |config| {
+                    let handler = self.provider.action_handler(&name)?;
+                    Some(Box::pin(async move { handler.validate(config).await }))
+                })
+                .await
             }
+            Err(e) => error_diag("failed to decode config", e.to_string()),
         };
-        let (diags, outs) = self
-            .run_diags("validate action config", handler.validate(config))
-            .await;
-        Ok(Response::new(Resp {
-            diagnostics: diags_with_warnings(diags, outs),
-        }))
+        Ok(Response::new(Resp { diagnostics }))
     }
 
     async fn plan_action(
@@ -1290,8 +1298,8 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
         tracing::debug!(action_type = %req.action_type, "PlanAction");
 
-        let (Some(ty), Some(handler)) = (
-            self.provider.action_cty(&req.action_type),
+        let (Some(block), Some(handler)) = (
+            self.provider.action_block(&req.action_type),
             self.provider.action_handler(&req.action_type),
         ) else {
             return Ok(Response::new(Resp {
@@ -1299,7 +1307,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 ..Default::default()
             }));
         };
-        let config = match decode_dynamic(&req.config, &ty) {
+        let config = match decode_config(&req.config, block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -1327,31 +1335,24 @@ impl tfplugin6::provider_server::Provider for ProviderService {
     ) -> Result<Response<tfplugin6::validate_list_resource_config::Response>, Status> {
         use tfplugin6::validate_list_resource_config::Response as Resp;
         let req = request.into_inner();
-        tracing::debug!(type_name = %req.type_name, "ValidateListResourceConfig");
+        let name = req.type_name;
 
-        let (Some(schema), Some(handler)) = (
-            self.provider.list_resource_schema(&req.type_name),
-            self.provider.list_resource_handler(&req.type_name),
-        ) else {
+        let Some(block) = self.provider.list_resource_schema(&name).map(|l| &l.config) else {
             return Ok(Response::new(Resp {
-                diagnostics: unknown_list_resource(&req.type_name),
+                diagnostics: unknown_list_resource(&name),
             }));
         };
-        let config_ty = schema.config.cty_type();
-        let config = match decode_dynamic(&req.config, &config_ty) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Response::new(Resp {
-                    diagnostics: error_diag("failed to decode list config", e.to_string()),
-                }))
+        let diagnostics = match decode_config(&req.config, block) {
+            Ok(config) => {
+                self.validate(Kind::ListResource, &name, config, |config| {
+                    let handler = self.provider.list_resource_handler(&name)?;
+                    Some(Box::pin(async move { handler.validate(config).await }))
+                })
+                .await
             }
+            Err(e) => error_diag("failed to decode config", e.to_string()),
         };
-        let (diags, outs) = self
-            .run_diags("validate list resource config", handler.validate(config))
-            .await;
-        Ok(Response::new(Resp {
-            diagnostics: diags_with_warnings(diags, outs),
-        }))
+        Ok(Response::new(Resp { diagnostics }))
     }
 
     // --- Provider-defined functions ----------------------------------------
@@ -1474,30 +1475,24 @@ impl tfplugin6::provider_server::Provider for ProviderService {
     ) -> Result<Response<tfplugin6::validate_state_store::Response>, Status> {
         use tfplugin6::validate_state_store::Response as Resp;
         let req = request.into_inner();
-        tracing::debug!(type_name = %req.type_name, "ValidateStateStoreConfig");
+        let name = req.type_name;
 
-        let Some(ty) = self.provider.state_store_cty(&req.type_name) else {
+        let Some(block) = self.provider.state_store_block(&name) else {
             return Ok(Response::new(Resp {
-                diagnostics: self.state_store_unavailable(&req.type_name),
+                diagnostics: self.state_store_unavailable(&name),
             }));
         };
-        let Some(handler) = self.provider.state_store_handler(&req.type_name) else {
-            return Ok(Response::new(Resp::default()));
-        };
-        let config = match decode_dynamic(&req.config, &ty) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(Response::new(Resp {
-                    diagnostics: error_diag("failed to decode state store config", e.to_string()),
-                }))
+        let diagnostics = match decode_config(&req.config, block) {
+            Ok(config) => {
+                self.validate(Kind::StateStore, &name, config, |config| {
+                    let handler = self.provider.state_store_handler(&name)?;
+                    Some(Box::pin(async move { handler.validate(config).await }))
+                })
+                .await
             }
+            Err(e) => error_diag("failed to decode config", e.to_string()),
         };
-        let (diags, outs) = self
-            .run_diags("validate state store config", handler.validate(config))
-            .await;
-        Ok(Response::new(Resp {
-            diagnostics: diags_with_warnings(diags, outs),
-        }))
+        Ok(Response::new(Resp { diagnostics }))
     }
 
     async fn configure_state_store(
@@ -1508,7 +1503,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let req = request.into_inner();
         tracing::debug!(type_name = %req.type_name, "ConfigureStateStore");
 
-        let Some(ty) = self.provider.state_store_cty(&req.type_name) else {
+        let Some(block) = self.provider.state_store_block(&req.type_name) else {
             return Ok(Response::new(Resp {
                 diagnostics: self.state_store_unavailable(&req.type_name),
                 capabilities: None,
@@ -1520,7 +1515,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 capabilities: None,
             }));
         };
-        let config = match decode_dynamic(&req.config, &ty) {
+        let config = match decode_config(&req.config, block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(Resp {
@@ -1715,13 +1710,13 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         };
 
         // Extract everything owned before re-borrowing `self` for dispatch.
-        let config_ty = schema.config.cty_type();
+        let config_block = &schema.config;
         let identity = schema.identity.clone();
         let object_type = schema.object_type.clone();
         let include_object = req.include_resource_object;
         let limit = req.limit;
 
-        let config = match decode_dynamic(&req.config, &config_ty) {
+        let config = match decode_config(&req.config, config_block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(event_stream(vec![Event {
@@ -1738,6 +1733,10 @@ impl tfplugin6::provider_server::Provider for ProviderService {
         let mut events: Vec<Event> = Vec::new();
         match outcome {
             Ok(mut items) => {
+                for item in &mut items {
+                    let object = std::mem::replace(&mut item.object, Value::Null);
+                    item.object = object.unknowns_to_null();
+                }
                 // Honor the host's result cap (`limit <= 0` means unbounded).
                 if limit > 0 && items.len() as i64 > limit {
                     items.truncate(limit as usize);
@@ -1845,15 +1844,15 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             r#type: Some(Type::Completed(Completed { diagnostics })),
         };
 
-        let (Some(ty), Some(handler)) = (
-            self.provider.action_cty(&req.action_type),
+        let (Some(block), Some(handler)) = (
+            self.provider.action_block(&req.action_type),
             self.provider.action_handler(&req.action_type),
         ) else {
             return Ok(Response::new(invoke_event_stream(vec![completed(
                 unknown_action(&req.action_type),
             )])));
         };
-        let config = match decode_dynamic(&req.config, &ty) {
+        let config = match decode_config(&req.config, block) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Response::new(invoke_event_stream(vec![completed(
@@ -1940,6 +1939,40 @@ fn decode_argument(dv: &tfplugin6::DynamicValue, ty: &Type) -> Result<Value, Cod
     } else {
         Ok(Value::Null)
     }
+}
+
+/// Decode a configuration block and fill in its declared defaults.
+fn decode_config(dv: &Option<tfplugin6::DynamicValue>, block: &Block) -> Result<Value, CodecError> {
+    let config = match decode_dynamic(dv, &block.cty_type())? {
+        // A block without any settings is an empty block, not a null.
+        Value::Null => Value::Object(Default::default()),
+        config => config,
+    };
+    let mut filled = config.clone();
+    apply_defaults(&mut filled, &config, block.fields());
+    Ok(filled)
+}
+
+/// Encode a handler's result, which must not contain unknowns any more.
+fn encode_complete(
+    value: &Value,
+    ty: &Type,
+) -> Result<tfplugin6::DynamicValue, Vec<tfplugin6::Diagnostic>> {
+    match value.first_unknown() {
+        Some(path) => Err(pb_diagnostics(vec![left_unknown(path)])),
+        None => encode_dynamic(value, ty)
+            .map_err(|e| error_diag("failed to encode handler result", e.to_string())),
+    }
+}
+
+/// The handler returned without producing a computed value.
+fn left_unknown(path: Vec<String>) -> Diag {
+    Diag::error(
+        format!("the provider did not set `{}`", path.join(".")),
+        "The handler returned while this computed attribute was still unknown. This is a \
+         bug in the provider.",
+    )
+    .at(path)
 }
 
 /// Encode a [`Value`] into a msgpack `DynamicValue` under `ty`.

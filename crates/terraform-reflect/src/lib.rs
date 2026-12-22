@@ -5,18 +5,17 @@
 //! extension attributes (declared in `terraform-attrs`) to produce a
 //! [`terraform_ir::Block`].
 //!
-//! Unit flags are read positionally by string key
-//! (`field.has_attr(Some("terraform"), "required")`); the one structured
-//! attribute, `search_key(...)`, is decoded via `terraform_attrs::Attr`, so this
-//! crate depends on `terraform-attrs` for that single read.
+//! Most of an attribute's meaning comes from its Rust *type* (`Option`,
+//! `Computed`, `TfValue`, sets vs lists); the markers cover only what a type can't
+//! say.
 
 mod reader;
 
 pub use reader::{
     data_source_list_name, data_source_name, ephemeral_name, reflect_action, reflect_block,
-    reflect_data_source, reflect_data_source_list, reflect_ephemeral, reflect_function,
-    reflect_list_resource, reflect_resource, reflect_state_store, reflect_variadic_function,
-    resource_name, PluralDataSource, ReflectError,
+    reflect_config_block, reflect_data_source, reflect_data_source_list, reflect_ephemeral,
+    reflect_function, reflect_list_resource, reflect_resource, reflect_state_store,
+    reflect_variadic_function, resource_name, ReflectError,
 };
 
 #[cfg(test)]
@@ -36,7 +35,7 @@ mod spike_tests {
         #[facet(terraform::force_new)]
         name: String,
 
-        #[facet(terraform::computed)]
+        #[facet(terraform::sensitive)]
         arn: String,
     }
 
@@ -69,14 +68,14 @@ mod spike_tests {
             "name should be terraform::force_new"
         );
         assert!(
-            !name.has_attr(Some("terraform"), "computed"),
-            "name should not be computed"
+            !name.has_attr(Some("terraform"), "sensitive"),
+            "name should not be sensitive"
         );
 
         let arn = fields.iter().find(|f| f.name == "arn").unwrap();
         assert!(
-            arn.has_attr(Some("terraform"), "computed"),
-            "arn should be terraform::computed"
+            arn.has_attr(Some("terraform"), "sensitive"),
+            "arn should be terraform::sensitive"
         );
         assert!(
             !arn.has_attr(Some("terraform"), "required"),

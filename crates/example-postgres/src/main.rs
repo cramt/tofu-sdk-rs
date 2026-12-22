@@ -5,8 +5,8 @@
 //! **extensions** (`pg_extension`) and **tables** (`pg_table`), plus two data
 //! sources — a singular `pg_database` (projected from the resource model) and a
 //! plural `pg_roles` list. Each resource implements the full lifecycle with
-//! drift detection (`read`), import, and config validation; `pg_table` adds a
-//! `modify_plan` replacement rule over nested `column` blocks.
+//! drift detection (`read`), import, and config validation; `pg_table` adds
+//! `force_new` fields inside nested `column` blocks.
 //!
 //! Connection settings come from the provider block, falling back to the
 //! standard `PG*` environment variables (see [`config`]). Run it against a local

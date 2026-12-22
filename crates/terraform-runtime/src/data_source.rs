@@ -1,30 +1,30 @@
 //! The author-facing data source traits and their internal type erasure.
 //!
-//! Data sources are read-only. There are two shapes, distinguished by how a
-//! lookup key matches (the `search_key` cardinality reflected from the model):
+//! Data sources are read-only, and their inputs are a type of their own: `Query`.
+//! There are two shapes:
 //!
-//! - [`DataSource`] — *singular*: a lookup by a unique (`exclusive`) key
-//!   resolves to a single object. `read` returns one `Model`.
-//! - [`DataSourceList`] — *plural*: a lookup by a generic (`shared`) key may
-//!   match any number of objects. `list` returns a `Vec<Model>`, which the
-//!   runtime wraps into the data source's `results` list.
+//! - [`DataSource`] — *singular*: `read` resolves a `Query` to one `Model`. Every
+//!   `Query` field must also be a `Model` field, since Terraform state echoes the
+//!   inputs; the rest of the model is computed output.
+//! - [`DataSourceList`] — *plural*: `list` resolves a `Query` to any number of
+//!   `Model`s, published as the computed `results` list. The query is free to hold
+//!   filters the model knows nothing about.
 //!
-//! Authors implement these over a plain Rust `Model`; the runtime wraps each
-//! handler in an adapter ([`DataSourceAdapter`] / [`DataSourceListAdapter`])
-//! that bridges the dynamic [`Value`] and the typed `Model`. The erased
-//! [`DynDataSource`] is what the gRPC service dispatches to for
-//! `ReadDataSource`.
+//! `Model` can be the same type a managed resource uses. The runtime wraps each
+//! handler in an adapter that bridges the dynamic [`Value`]; the erased
+//! [`DynDataSource`] is what the gRPC service dispatches `ReadDataSource` to.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use facet::Facet;
-use terraform_codec::{from_value, to_value};
+use terraform_codec::to_value;
 use terraform_value::Value;
 
+use crate::builder::BoxFuture;
 use crate::ctx::{current_ctx, Ctx};
-use crate::resource::{codec_diag, Diag, Diagnostics, Severity};
+use crate::draft::Draft;
+use crate::resource::{codec_diag, decode, Diag, Diagnostics, Severity};
 
 /// An error returned by a data source read, surfaced to Terraform as an error
 /// diagnostic.
@@ -75,31 +75,24 @@ impl From<DataSourceError> for Diag {
     }
 }
 
-/// A read-only data source type.
-///
-/// Implement this over a `Model` struct that reflects (via `#[derive(Facet)]`)
-/// the data source's schema. The `read` method receives the configured
-/// arguments (computed attributes arrive as their zero value) and returns the
-/// fully-populated state.
+/// A read-only data source resolving to one object.
 #[async_trait]
 pub trait DataSource: Send + Sync + 'static {
-    /// The Rust type modeling this data source's schema (arguments + computed
-    /// results).
+    /// The inputs, as `Option`-ness and defaults on its fields say.
+    type Query: Facet<'static> + Send + Sync;
+    /// The resulting object. Must contain every `Query` field.
     type Model: Facet<'static> + Send + Sync;
 
-    /// Read the data source from its configuration and return the state with
-    /// computed attributes filled in. Use `ctx` to emit success warnings or
-    /// observe cancellation.
-    async fn read(
-        &self,
-        ctx: &mut Ctx,
-        config: Self::Model,
-    ) -> Result<Self::Model, DataSourceError>;
+    /// Look the object up. Use `ctx` to emit success warnings or observe
+    /// cancellation.
+    async fn read(&self, ctx: &mut Ctx, query: Self::Query)
+        -> Result<Self::Model, DataSourceError>;
 
-    /// Validate the data source configuration, returning any diagnostics. Runs
-    /// before reading; unset/unknown attributes arrive as their zero value.
-    /// Defaults to no diagnostics.
-    async fn validate(&self, _ctx: &mut Ctx, _config: Self::Model) -> Vec<Diag> {
+    /// Validate the query, returning any diagnostics.
+    ///
+    /// Runs before the provider is configured, so there is no `self`, and values may
+    /// still be unknown (see [`Draft`]). Defaults to no diagnostics.
+    async fn validate(_ctx: &mut Ctx, _query: Draft<Self::Query>) -> Vec<Diag> {
         Vec::new()
     }
 }
@@ -125,15 +118,24 @@ impl<D: DataSource> DataSourceAdapter<D> {
     }
 }
 
+/// `D`'s validation, callable before any `D` exists.
+pub(crate) fn validate_data_source<D: DataSource>(config: Value) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => D::validate(&mut current_ctx(), draft).await,
+            Err(diags) => diags,
+        }
+    })
+}
+
 #[async_trait]
 impl<D: DataSource> DynDataSource for DataSourceAdapter<D> {
     async fn read(&self, config: Value) -> Result<Value, Diagnostics> {
         let mut ctx = current_ctx();
-        let model: D::Model =
-            from_value(&config).map_err(|e| codec_diag("decode data source config", e))?;
+        let query: D::Query = decode("decode data source config", &config)?;
         let result = self
             .inner
-            .read(&mut ctx, model)
+            .read(&mut ctx, query)
             .await
             .map_err(Diag::from)
             .map_err(|d| vec![d])?;
@@ -141,90 +143,86 @@ impl<D: DataSource> DynDataSource for DataSourceAdapter<D> {
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        let mut ctx = current_ctx();
-        match from_value::<D::Model>(&config) {
-            Ok(model) => self.inner.validate(&mut ctx, model).await,
-            Err(e) => codec_diag("decode data source config for validation", e),
-        }
+        validate_data_source::<D>(config).await
     }
 }
 
-/// A plural data source: a lookup by a generic (`shared`) key that may match any
-/// number of objects.
-///
-/// Implement this over the same `Model` as the resource. `list` receives a query
-/// whose `search_key(shared)` fields are populated from the configuration (the
-/// rest are their zero value) and returns every matching object. The runtime
-/// wraps the results into the data source's computed `results` list.
+/// A read-only data source resolving to any number of objects, published as a
+/// computed `results` list.
 #[async_trait]
 pub trait DataSourceList: Send + Sync + 'static {
-    /// The Rust type modeling this data source's schema (search keys + the shape
-    /// of each result object).
+    /// The filters, as `Option`-ness and defaults on its fields say.
+    type Query: Facet<'static> + Send + Sync;
+    /// One resulting object.
     type Model: Facet<'static> + Send + Sync;
 
-    /// Return every object matching the populated search keys in `query`. Use
-    /// `ctx` to emit success warnings or observe cancellation.
+    /// Return every object matching `query`. Use `ctx` to emit success warnings or
+    /// observe cancellation.
     async fn list(
         &self,
         ctx: &mut Ctx,
-        query: Self::Model,
+        query: Self::Query,
     ) -> Result<Vec<Self::Model>, DataSourceError>;
+
+    /// Validate the query, returning any diagnostics.
+    ///
+    /// Runs before the provider is configured, so there is no `self`, and values may
+    /// still be unknown (see [`Draft`]). Defaults to no diagnostics.
+    async fn validate(_ctx: &mut Ctx, _query: Draft<Self::Query>) -> Vec<Diag> {
+        Vec::new()
+    }
 }
 
-/// Wraps a typed [`DataSourceList`] as an erased [`DynDataSource`]. It decodes
-/// the query, calls `list`, and assembles the `{ <search keys>, results: [...] }`
-/// wrapper object the plural schema expects.
+/// Wraps a typed [`DataSourceList`] as an erased [`DynDataSource`].
 pub struct DataSourceListAdapter<D: DataSourceList> {
     inner: D,
-    /// The `search_key(shared)` field names, echoed back into the wrapper.
-    shared_keys: Vec<String>,
 }
 
 impl<D: DataSourceList> DataSourceListAdapter<D> {
-    /// Erase `data_source` (with its reflected shared-key names) behind an
-    /// `Arc<dyn DynDataSource>`.
-    pub fn erased(data_source: D, shared_keys: Vec<String>) -> Arc<dyn DynDataSource> {
-        Arc::new(DataSourceListAdapter {
-            inner: data_source,
-            shared_keys,
-        })
+    /// Erase `data_source` behind an `Arc<dyn DynDataSource>`.
+    pub fn erased(data_source: D) -> Arc<dyn DynDataSource> {
+        Arc::new(DataSourceListAdapter { inner: data_source })
     }
+}
+
+/// `D`'s validation, callable before any `D` exists.
+pub(crate) fn validate_data_source_list<D: DataSourceList>(
+    config: Value,
+) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => D::validate(&mut current_ctx(), draft).await,
+            Err(diags) => diags,
+        }
+    })
 }
 
 #[async_trait]
 impl<D: DataSourceList> DynDataSource for DataSourceListAdapter<D> {
     async fn read(&self, config: Value) -> Result<Value, Diagnostics> {
-        // The plural config wraps the shared-key inputs (its `results` key, if
-        // present, is not a model field and is ignored by the decode).
         let mut ctx = current_ctx();
-        let query: D::Model =
-            from_value(&config).map_err(|e| codec_diag("decode data source query", e))?;
+        let query: D::Query = decode("decode data source query", &config)?;
         let items = self
             .inner
             .list(&mut ctx, query)
             .await
             .map_err(Diag::from)
             .map_err(|d| vec![d])?;
+        let results = items
+            .iter()
+            .map(|item| to_value(item).map_err(|e| codec_diag("encode data source result", e)))
+            .collect::<Result<_, _>>()?;
 
-        let mut results = Vec::with_capacity(items.len());
-        for item in &items {
-            results.push(to_value(item).map_err(|e| codec_diag("encode data source result", e))?);
-        }
-
-        // Echo the search-key inputs back alongside the results list.
-        let mut wrapper = BTreeMap::new();
-        if let Value::Object(cfg) = &config {
-            for key in &self.shared_keys {
-                wrapper.insert(key.clone(), cfg.get(key).cloned().unwrap_or(Value::Null));
-            }
-        }
-        wrapper.insert("results".to_string(), Value::List(results));
-        Ok(Value::Object(wrapper))
+        // The state is the query echoed back, plus the results.
+        let mut state = match config {
+            Value::Object(fields) => fields,
+            _ => Default::default(),
+        };
+        state.insert("results".to_string(), Value::List(results));
+        Ok(Value::Object(state))
     }
 
-    async fn validate(&self, _config: Value) -> Diagnostics {
-        // Plural data sources expose only search-key inputs; validation of the
-        // query is left to the read handler for now.
-        Vec::new()
+    async fn validate(&self, config: Value) -> Diagnostics {
+        validate_data_source_list::<D>(config).await
     }
 }

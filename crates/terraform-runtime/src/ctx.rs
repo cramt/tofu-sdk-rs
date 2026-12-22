@@ -21,9 +21,12 @@
 //! so non-Rust frontends (the Node binding) need no change.
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use facet::Facet;
+use terraform_value::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::resource::Diag;
@@ -42,6 +45,7 @@ struct CtxSink {
     private_out: Option<Vec<u8>>,
     renew_at: Option<SystemTime>,
     progress: Vec<String>,
+    checkpoint: Option<Value>,
 }
 
 /// The context handed to every handler call as `&mut Ctx`.
@@ -117,6 +121,17 @@ impl Ctx {
         self.lock().progress.push(message.into());
     }
 
+    /// Untyped [`ResourceCtx::checkpoint`], for dynamic-seam frontends. Unknown
+    /// values are stored as null.
+    pub fn checkpoint_value(&mut self, state: Value) {
+        self.lock().checkpoint = Some(state.unknowns_to_null());
+    }
+
+    /// Take back the last checkpoint, for a caller that cleans up after it itself.
+    pub(crate) fn take_checkpoint(&mut self) -> Option<Value> {
+        self.lock().checkpoint.take()
+    }
+
     /// Whether `StopProvider` has been received — poll this in long loops.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
@@ -145,7 +160,56 @@ impl Ctx {
             private_out: sink.private_out.take(),
             renew_at: sink.renew_at.take(),
             progress: std::mem::take(&mut sink.progress),
+            checkpoint: sink.checkpoint.take(),
         }
+    }
+}
+
+/// The [`Ctx`] of a `create`/`update`, which can also record partial progress.
+/// Everything on [`Ctx`] is available through deref.
+pub struct ResourceCtx<M> {
+    ctx: Ctx,
+    model: PhantomData<fn(&M)>,
+}
+
+impl<M: Facet<'static>> ResourceCtx<M> {
+    pub(crate) fn new(ctx: Ctx) -> Self {
+        ResourceCtx {
+            ctx,
+            model: PhantomData,
+        }
+    }
+
+    /// Record the resource's real state so far. If the handler then fails, panics
+    /// or runs into its timeout, this is what lands in Terraform state; after a
+    /// success only the returned model counts. Computed fields may still be
+    /// unknown.
+    ///
+    /// ```ignore
+    /// planned.id = api.create(&planned).await?.id.into();
+    /// ctx.checkpoint(&planned);          // the object exists from here on
+    /// api.tag(&planned).await?;          // may fail without orphaning it
+    /// ```
+    pub fn checkpoint(&mut self, state: &M) {
+        match terraform_codec::to_value(state) {
+            Ok(value) => self.ctx.checkpoint_value(value),
+            Err(e) => self
+                .ctx
+                .warn("could not record partial state", e.to_string()),
+        }
+    }
+}
+
+impl<M> std::ops::Deref for ResourceCtx<M> {
+    type Target = Ctx;
+    fn deref(&self) -> &Ctx {
+        &self.ctx
+    }
+}
+
+impl<M> std::ops::DerefMut for ResourceCtx<M> {
+    fn deref_mut(&mut self) -> &mut Ctx {
+        &mut self.ctx
     }
 }
 
@@ -160,6 +224,8 @@ pub(crate) struct CtxOutputs {
     /// Progress messages emitted by an action's `invoke`, surfaced as
     /// `InvokeAction` progress events.
     pub progress: Vec<String>,
+    /// The last state a `create`/`update` recorded, used if it then fails.
+    pub checkpoint: Option<Value>,
 }
 
 /// Run `fut` with `ctx` installed as the ambient handler context, returning the

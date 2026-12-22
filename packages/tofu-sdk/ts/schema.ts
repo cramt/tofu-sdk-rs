@@ -139,6 +139,8 @@ export interface AttributeJson {
   writeOnly: boolean;
   deprecated: boolean;
   identity: boolean;
+  /** The value the planner fills in when config leaves the attribute unset. */
+  default?: unknown;
   /**
    * Present when this is a **nested attribute** (structured data whose inner
    * fields carry their own dispositions). `type` still holds the equivalent cty
@@ -163,12 +165,51 @@ export interface BlockJson {
   block: { attributes: AttributeJson[]; blocks: BlockJson[] };
 }
 
+// --- drafts --------------------------------------------------------------------
+
+/**
+ * A value Terraform cannot tell yet, because it comes from a resource that has not
+ * been applied. A symbol, so it is equal only to itself and never passes for data.
+ */
+export const UNKNOWN: unique symbol = Symbol("unknown");
+export type Unknown = typeof UNKNOWN;
+
+/** Any value of a {@link Draft}: known, unset (`null`) or {@link UNKNOWN}. */
+export type DraftValue<T> = Draft<NonNullable<T>> | null | Unknown;
+
+/**
+ * A model before all its values are known, as `validate`, `modifyPlan` and an
+ * action's `plan` see it. Narrow a field with {@link isKnown} before using it.
+ */
+export type Draft<T> = T extends Set<infer U>
+  ? Set<U | Unknown>
+  : T extends (infer U)[]
+    ? DraftValue<U>[]
+    : T extends object
+      ? { [K in keyof T]-?: DraftValue<T[K]> }
+      : T;
+
+/** Whether a draft value is there: neither unset nor {@link UNKNOWN}. */
+export function isKnown<T>(value: T): value is Exclude<T, null | undefined | Unknown> {
+  return value !== null && value !== undefined && (value as unknown) !== UNKNOWN;
+}
+
+/** Parse a draft sent by the addon, which spells unknown as a marker object. */
+export function parseDraft(json: string): unknown {
+  return JSON.parse(json, (_key, value) =>
+    value !== null && typeof value === "object" && value["$tofu:unknown"] === true
+      ? UNKNOWN
+      : value,
+  );
+}
+
 // --- Zod introspection -------------------------------------------------------
 
 /** The slice of Zod 4's internal type def we read. */
 interface ZodDef {
   type: string;
   innerType?: z.ZodType;
+  defaultValue?: unknown;
   element?: z.ZodType;
   valueType?: z.ZodType;
   shape?: Record<string, z.ZodType>;
@@ -204,14 +245,27 @@ const WRAPPERS = new Set([
   "nonoptional",
 ]);
 
+interface Peeled {
+  core: z.ZodType;
+  /** The caller may leave the field out. */
+  optional: boolean;
+  /** `null` is one of the type's own values. */
+  nullable: boolean;
+  /** The `.default(…)` value, if any. */
+  defaultValue: unknown;
+  meta: TfMeta;
+}
+
 /**
  * Strip the optionality wrappers off a Zod type, returning the core type, whether
  * the field is **optional**, and the merged `.meta()` gathered across the chain
  * (a `.meta()` on the field survives wrappers like `.optional()`, which hide it
  * on an inner type).
  */
-function peel(t: z.ZodType): { core: z.ZodType; optional: boolean; meta: TfMeta } {
+function peel(t: z.ZodType): Peeled {
   let optional = false;
+  let nullable = false;
+  let defaultValue: unknown;
   let cur = t;
   let meta: TfMeta = {};
   const seen = new Set<z.ZodType>();
@@ -221,12 +275,14 @@ function peel(t: z.ZodType): { core: z.ZodType; optional: boolean; meta: TfMeta 
     const m = readMeta(cur);
     if (m) meta = { ...m, ...meta }; // outer (more specific) wins
     const d = zdef(cur);
-    if (!WRAPPERS.has(d.type) || !d.innerType) return { core: cur, optional, meta };
+    if (!WRAPPERS.has(d.type) || !d.innerType) return { core: cur, optional, nullable, defaultValue, meta };
     if (d.type === "optional" || d.type === "default" || d.type === "prefault") optional = true;
     if (d.type === "nonoptional") optional = false;
+    if (d.type === "nullable") nullable = true;
+    if (d.type === "default" || d.type === "prefault") defaultValue ??= d.defaultValue;
     cur = d.innerType;
   }
-  return { core: cur, optional, meta };
+  return { core: cur, optional, nullable, defaultValue, meta };
 }
 
 /** Whether a Zod type is a cty scalar (string/number/bool family). */
@@ -467,7 +523,7 @@ function nestedTypeFor(ft: z.ZodType, markedSet: boolean): NestedTypeJson | unde
  * dispositions; recurses into nested-attribute types). Shared by block contents
  * and nested-attribute contents. */
 function attributeJson(name: string, ft: z.ZodType): AttributeJson {
-  const { optional, meta } = peel(ft);
+  const { optional, defaultValue, meta } = peel(ft);
   const computed = meta.computed === true;
   const isSet = meta.set === true;
   const nestedType = nestedTypeFor(ft, isSet);
@@ -485,6 +541,7 @@ function attributeJson(name: string, ft: z.ZodType): AttributeJson {
     writeOnly: meta.writeOnly === true,
     deprecated: meta.deprecated === true,
     identity: meta.identity === true,
+    ...(defaultValue !== undefined ? { default: defaultValue } : {}),
     ...(nestedType ? { nestedType } : {}),
   };
 }
@@ -516,7 +573,9 @@ function blockFromField(name: string, ft: z.ZodType, markedSet: boolean): BlockJ
     name,
     nesting: "single",
     minItems: optional ? 0 : 1,
-    maxItems: 1,
+    // Terraform requires min == max for single nesting; an optional block is one
+    // whose value may be null.
+    maxItems: optional ? 0 : 1,
     block: { attributes: attributesFromObject(core), blocks: [] },
   };
 }
@@ -543,7 +602,7 @@ export function schemaJson(
   const attributes: AttributeJson[] = [];
   const blocks: BlockJson[] = [];
   for (const [name, ft] of Object.entries(shape)) {
-    const { optional, meta } = peel(ft);
+    const { optional, defaultValue, meta } = peel(ft);
     const isBlock = meta.block === true || aBlocks.has(name);
     const isSet = meta.set === true || aSet.has(name);
     if (isBlock) {
@@ -572,6 +631,7 @@ export function schemaJson(
       writeOnly: meta.writeOnly === true || aWriteOnly.has(name),
       deprecated: meta.deprecated === true || aDeprecated.has(name),
       identity: meta.identity === true || aIdentity.has(name),
+      ...(defaultValue !== undefined ? { default: defaultValue } : {}),
       ...(nestedType ? { nestedType } : {}),
     });
   }
@@ -581,43 +641,49 @@ export function schemaJson(
 // --- boundary marshaling (JS Set ⇄ JSON array) -------------------------------
 
 /**
- * Revive a parsed JSON value into the shape `z.infer` promises, converting the
- * JSON **arrays** that back `z.set(scalar)` fields into JS `Set`s (recursively,
- * through objects/arrays/records). The inverse — `Set` → array on the way out —
- * is a plain `JSON.stringify` replacer (see {@link setReplacer}); only the input
- * direction needs the schema to know *which* arrays are sets.
+ * Revive a parsed JSON value into the shape `z.infer` promises: the JSON arrays
+ * that back `z.set(scalar)` fields become JS `Set`s, and an unset attribute, which
+ * Terraform sends as `null`, is left out where the type says `.optional()` rather
+ * than `.nullable()`. Without the latter, a handler returning `{ ...planned }` would
+ * not match its own schema.
  */
 export function reviveSets<T>(schema: z.ZodType, value: unknown): T {
-  return revive(schema, value) as T;
+  return revive(schema, value, false) as T;
 }
 
-function revive(t: z.ZodType, value: unknown): unknown {
+/** {@link reviveSets} for a {@link Draft}, where unset stays `null`. */
+export function reviveDraft<T>(schema: z.ZodType, value: unknown): Draft<T> {
+  return revive(schema, value, true) as Draft<T>;
+}
+
+function revive(t: z.ZodType, value: unknown, draft: boolean): unknown {
   if (value === null || value === undefined) return value;
-  const { core } = peel(t);
-  const d = zdef(core);
+  const d = zdef(peel(t).core);
+  const each = (element: z.ZodType) => (v: unknown) => revive(element, v, draft);
   switch (d.type) {
     case "set":
-      return Array.isArray(value)
-        ? new Set((value as unknown[]).map((v) => revive(d.valueType!, v)))
-        : value;
+      return Array.isArray(value) ? new Set(value.map(each(d.valueType!))) : value;
     case "array":
-      return Array.isArray(value) ? (value as unknown[]).map((v) => revive(d.element!, v)) : value;
+      return Array.isArray(value) ? value.map(each(d.element!)) : value;
     case "object": {
       if (typeof value !== "object") return value;
-      const shape = d.shape ?? {};
       const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
-      for (const [k, ft] of Object.entries(shape)) {
-        if (k in out) out[k] = revive(ft, out[k]);
+      for (const [k, ft] of Object.entries(d.shape ?? {})) {
+        if (!(k in out)) continue;
+        const { optional, nullable } = peel(ft);
+        if (out[k] === null && optional && !nullable && !draft) delete out[k];
+        else out[k] = revive(ft, out[k], draft);
       }
       return out;
     }
     case "record": {
       if (typeof value !== "object") return value;
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = revive(d.valueType!, v);
-      }
-      return out;
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+          k,
+          revive(d.valueType!, v, draft),
+        ]),
+      );
     }
     default:
       return value;

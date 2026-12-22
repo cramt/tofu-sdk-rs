@@ -14,7 +14,7 @@ objects.
 | Resource | `pg_database` | Optional `owner`; owner change via `ALTER DATABASE`. |
 | Resource | `pg_schema` | Optional `owner` (`AUTHORIZATION`). |
 | Resource | `pg_extension` | Installable `version`, upgradable in place; computed `installed_version`. |
-| Resource | `pg_table` | Columns as repeatable **nested blocks**; a `modify_plan` rule forces replacement when columns change. |
+| Resource | `pg_table` | Columns as repeatable **nested blocks** whose `force_new` fields replace the table when they change. |
 | Data source | `pg_database` | Singular lookup by name — projected from the **same model** as the resource. |
 | Data source | `pg_roles` | Plural list of roles (dedicated, secret-free model). |
 
@@ -38,23 +38,20 @@ out of band, so Terraform plans to recreate it), `import`, and `validate`.
 - **Write-only secrets.** `pg_role.password` is `#[facet(terraform::write_only)]`
   — the handler sees it at apply time, but the runtime nulls it out of every
   persisted state.
-- **Defaults are applied handler-side, not via the schema.** Terraform only lets
-  a provider inject a default for an attribute that is Optional *and* Computed,
-  which this SDK cannot currently express (`Option` + `computed` collapses to
-  read-only computed; a schema `default` on a plain optional makes OpenTofu
-  reject the plan with *"planned value … for a non-computed attribute"*). So
-  optional flags (`login`, `superuser`, `nullable`, `schema`, …) are plain
-  `Option<T>` and the handler applies the default (`login.unwrap_or(true)`,
-  `schema.unwrap_or("public")`, …).
+- **Defaults are applied handler-side here.** The optional flags (`login`,
+  `superuser`, `nullable`, `schema`, …) are plain `Option<T>` and stay null in state
+  when omitted. To have the plan show the value instead, make the field a plain `T`
+  with `#[facet(terraform::default("…"))]`.
 - **Avoiding perpetual diffs.** Plain-optional attributes that the handler
   defaults (and `owner`) are **not** refreshed by `read` — an omitted value
   stays null in state instead of drifting to its catalog value every plan. Only
   the truly computed attributes (`oid`, `installed_version`) are refreshed. The
   data-source projection of `owner` is read back as computed.
-- **`modify_plan` for replacement rules.** `pg_table` recreates the table when
-  its `column` blocks change, rather than emitting `ALTER TABLE` (deliberately
-  conservative about data); see the `modify_plan` impl in
-  [`src/table.rs`](src/table.rs).
+- **`force_new` inside nested blocks.** `pg_table` recreates the table when its
+  `column` blocks change, rather than emitting `ALTER TABLE`, by marking the block's
+  fields `force_new`; see [`src/table.rs`](src/table.rs).
+- **Checkpoints.** Each `create` calls `ctx.checkpoint` right after its DDL succeeds,
+  so failing to read the OID back doesn't orphan the object.
 
 ## Run it by hand
 

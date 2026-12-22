@@ -1,0 +1,20 @@
+[package]
+name = "contract-provider"
+description = "Test fixture: one resource per runtime contract that only a real engine can verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+facet = { workspace = true }
+terraform-provider = { workspace = true }
+terraform-runtime = { workspace = true }
+# Struct-payload attributes (`resource("…")`) name this crate by path.
+terraform-attrs = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

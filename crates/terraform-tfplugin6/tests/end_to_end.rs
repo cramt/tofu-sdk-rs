@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use facet::Facet;
 use terraform_attrs as terraform;
 use terraform_reflect::reflect_resource;
-use terraform_tfplugin6::{emit_schema, tfplugin6};
+use terraform_tfplugin6::{emit_schema, tfplugin6, SchemaRole};
+use terraform_value::Computed;
 
 #[derive(Facet)]
 #[facet(terraform::resource)]
@@ -24,8 +25,7 @@ struct Bucket {
     name: String,
 
     /// The ARN assigned by AWS.
-    #[facet(terraform::computed)]
-    arn: String,
+    arn: Computed<String>,
 
     /// Free-form tags.
     tags: HashMap<String, String>,
@@ -61,7 +61,7 @@ fn bucket_reflects_to_terraform_schema() {
     assert_eq!(resource.name, "aws_s3_bucket");
 
     // Emit the IR to a Terraform protocol schema at schema version 3.
-    let schema = emit_schema(&resource.block, 3);
+    let schema = emit_schema(&resource.block, 3, SchemaRole::Managed);
     assert_eq!(schema.version, 3);
     let block = schema.block.expect("schema has a top-level block");
 

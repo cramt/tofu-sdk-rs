@@ -4,7 +4,7 @@
 // computed/forceNew arrays are type-checked against the schema fields. In a real
 // package you would `require("@tofu-sdk/core")`; in-repo we require the build.
 const { z } = require("zod");
-const { Provider } = require("../dist/index.js");
+const { Provider, isKnown } = require("../dist/index.js");
 
 const ARN_PREFIX = "arn:aws:s3:::";
 
@@ -112,10 +112,10 @@ new Provider()
       const name = sourceState?.label ?? "";
       return { name, arn: `${ARN_PREFIX}${name}`, region };
     },
-    // Reject invalid config early. `name` may be null (unset/unknown), so guard.
+    // Reject invalid config early. `name` may be unset or not known yet.
     validate(config) {
       const diagnostics = [];
-      if (config.name && config.name !== config.name.toLowerCase()) {
+      if (isKnown(config.name) && config.name !== config.name.toLowerCase()) {
         diagnostics.push({
           severity: "error",
           summary: "bucket name must be lowercase",

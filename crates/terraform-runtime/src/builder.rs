@@ -25,33 +25,36 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use facet::Facet;
-use terraform_codec::from_value;
 use terraform_ir::{
     ActionSchema, Block, DataSourceSchema, EphemeralSchema, FunctionSignature, ListResourceSchema,
     ProviderSchema, ResourceSchema, StateStoreSchema,
 };
 use terraform_reflect::{
-    data_source_list_name, data_source_name, ephemeral_name, reflect_action, reflect_block,
+    data_source_list_name, data_source_name, ephemeral_name, reflect_action, reflect_config_block,
     reflect_data_source, reflect_data_source_list, reflect_ephemeral, reflect_function,
     reflect_list_resource, reflect_resource, reflect_state_store, reflect_variadic_function,
-    resource_name, PluralDataSource, ReflectError,
+    resource_name, ReflectError,
 };
 use terraform_value::{Type, Value};
 use tokio::sync::OnceCell;
 
 use async_trait::async_trait;
 
-use crate::action::{Action, ActionAdapter, DynAction};
+use crate::action::{validate_action, Action, ActionAdapter, DynAction};
 use crate::data_source::{
-    DataSource, DataSourceAdapter, DataSourceList, DataSourceListAdapter, DynDataSource,
+    validate_data_source, validate_data_source_list, DataSource, DataSourceAdapter, DataSourceList,
+    DataSourceListAdapter, DynDataSource,
 };
-use crate::ephemeral::{DynEphemeral, Ephemeral, EphemeralAdapter};
+use crate::draft::Draft;
+use crate::ephemeral::{validate_ephemeral, DynEphemeral, Ephemeral, EphemeralAdapter};
 use crate::function::{
     DynFunction, Function, FunctionAdapter, VariadicFunction, VariadicFunctionAdapter,
 };
-use crate::list::{DynListResource, ListResource, ListResourceAdapter};
-use crate::resource::{Diag, Diagnostics, DynResource, Resource, ResourceAdapter};
-use crate::state_store::{DynStateStore, StateStore, StateStoreAdapter};
+use crate::list::{validate_list_resource, DynListResource, ListResource, ListResourceAdapter};
+use crate::resource::{
+    decode, validate_resource, Diag, Diagnostics, DynResource, Resource, ResourceAdapter,
+};
+use crate::state_store::{validate_state_store, DynStateStore, StateStore, StateStoreAdapter};
 
 /// An erased provider-configure callback, the dynamic-seam counterpart to
 /// [`ProviderBuilder::configure`]. It runs side effects from the decoded provider
@@ -72,8 +75,8 @@ pub trait DynValidateConfig: Send + Sync {
     async fn validate(&self, config: Value) -> Diagnostics;
 }
 
-/// Bridges a typed `Fn(C) -> Future<Output = Diagnostics>` closure to the erased
-/// [`DynValidateConfig`], decoding the dynamic [`Value`] into `C` first.
+/// Bridges a typed `Fn(Draft<C>) -> Future<Output = Diagnostics>` closure to the erased
+/// [`DynValidateConfig`], wrapping the dynamic [`Value`] first.
 struct TypedValidateConfig<C, F> {
     f: F,
     _marker: PhantomData<fn(C)>,
@@ -83,16 +86,13 @@ struct TypedValidateConfig<C, F> {
 impl<C, F, Fut> DynValidateConfig for TypedValidateConfig<C, F>
 where
     C: Facet<'static> + Send,
-    F: Fn(C) -> Fut + Send + Sync,
+    F: Fn(Draft<C>) -> Fut + Send + Sync,
     Fut: Future<Output = Diagnostics> + Send,
 {
     async fn validate(&self, config: Value) -> Diagnostics {
-        match from_value::<C>(&config) {
+        match Draft::new("decode provider config for validation", config) {
             Ok(cfg) => (self.f)(cfg).await,
-            Err(e) => vec![Diag::error(
-                "failed to decode provider config for validation",
-                e.to_string(),
-            )],
+            Err(diags) => diags,
         }
     }
 }
@@ -165,7 +165,7 @@ impl<M, E: Into<Diag>> IntoConfigured<M> for Result<Arc<M>, E> {
 }
 
 /// A `Send` boxed future, the erased form of a handler/closure's async result.
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// The set of resource handlers keyed by type name.
 type ResourceMap = HashMap<String, Arc<dyn DynResource>>;
@@ -188,6 +188,24 @@ type ActionMap = HashMap<String, Arc<dyn DynAction>>;
 /// The set of function handlers keyed by name. Functions are pure (no provider
 /// meta), so they are always eager.
 type FunctionMap = HashMap<String, Arc<dyn DynFunction>>;
+
+/// What a [`ValidateFn`] validates. Resources and data sources are separate
+/// namespaces, so a type name alone is ambiguous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    Resource,
+    DataSource,
+    Ephemeral,
+    ListResource,
+    StateStore,
+    Action,
+}
+
+/// A typed handler's validation, known from registration on, unlike a meta-backed
+/// handler itself, which only exists after `ConfigureProvider`.
+pub(crate) type ValidateFn = fn(Value) -> BoxFuture<Diagnostics>;
+
+type Validators = HashMap<(Kind, String), ValidateFn>;
 
 /// The meta-backed handlers built once `ConfigureProvider` runs.
 #[derive(Default)]
@@ -269,8 +287,8 @@ pub struct Provider {
     eager_action: Arc<ActionMap>,
     /// Function handlers (pure; always available, even before configure).
     functions: Arc<FunctionMap>,
-    /// The `cty` type of the provider config block, for decoding `ConfigureProvider`.
-    config_ty: Option<Type>,
+    /// Validation of every typed handler, by kind and type name.
+    validators: Arc<Validators>,
     /// Builds the meta and the meta-backed handlers from decoded config. `None`
     /// when the provider has no `configure` step.
     configure: Option<Arc<ConfigureFn>>,
@@ -293,6 +311,12 @@ impl Provider {
     /// The reflected provider IR.
     pub fn schema(&self) -> &ProviderSchema {
         &self.schema
+    }
+
+    /// The validation of a typed handler. `None` for a dynamic-seam one, which
+    /// validates through its handler.
+    pub(crate) fn validator(&self, kind: Kind, name: &str) -> Option<ValidateFn> {
+        self.validators.get(&(kind, name.to_string())).copied()
     }
 
     /// The handler for resource type `name`, if registered. Configured
@@ -356,14 +380,13 @@ impl Provider {
         self.eager_state_store.get(name).map(Arc::clone)
     }
 
-    /// The `cty` type of state store `name`'s config block, for decoding
-    /// `ValidateStateStoreConfig` / `ConfigureStateStore`.
-    pub(crate) fn state_store_cty(&self, name: &str) -> Option<Type> {
+    /// The schema block of state store `name`.
+    pub(crate) fn state_store_block(&self, name: &str) -> Option<&Block> {
         self.schema
             .state_stores
             .iter()
-            .find(|s| s.name == name)
-            .map(|s| s.block.cty_type())
+            .find(|x| x.name == name)
+            .map(|x| &x.block)
     }
 
     /// The handler for action type `name`, if registered. Configured (meta-backed)
@@ -377,24 +400,18 @@ impl Provider {
         self.eager_action.get(name).map(Arc::clone)
     }
 
-    /// The `cty` type of action `name`'s config block, for decoding
-    /// `ValidateActionConfig` / `PlanAction` / `InvokeAction`.
-    pub(crate) fn action_cty(&self, name: &str) -> Option<Type> {
+    /// The schema block of action `name`.
+    pub(crate) fn action_block(&self, name: &str) -> Option<&Block> {
         self.schema
             .actions
             .iter()
-            .find(|a| a.name == name)
-            .map(|a| a.block.cty_type())
+            .find(|x| x.name == name)
+            .map(|x| &x.block)
     }
 
     /// The handler for function `name`, if registered.
     pub(crate) fn function_handler(&self, name: &str) -> Option<Arc<dyn DynFunction>> {
         self.functions.get(name).map(Arc::clone)
-    }
-
-    /// The `cty` object type of resource `name`, derived from its schema block.
-    pub(crate) fn resource_cty(&self, name: &str) -> Option<Type> {
-        self.resource_block(name).map(Block::cty_type)
     }
 
     /// The schema block of resource `name`.
@@ -424,30 +441,31 @@ impl Provider {
             .and_then(|r| r.identity.as_ref())
     }
 
-    /// The `cty` object type of data source `name`, derived from its schema block.
-    pub(crate) fn data_source_cty(&self, name: &str) -> Option<Type> {
+    /// The schema block of data source `name`.
+    pub(crate) fn data_source_block(&self, name: &str) -> Option<&Block> {
         self.schema
             .data_sources
             .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.block.cty_type())
+            .find(|x| x.name == name)
+            .map(|x| &x.block)
     }
 
-    /// The `cty` object type of ephemeral resource `name`, from its schema block.
-    pub(crate) fn ephemeral_cty(&self, name: &str) -> Option<Type> {
+    /// The schema block of ephemeral resource `name`.
+    pub(crate) fn ephemeral_block(&self, name: &str) -> Option<&Block> {
         self.schema
             .ephemeral_resources
             .iter()
-            .find(|e| e.name == name)
-            .map(|e| e.block.cty_type())
+            .find(|x| x.name == name)
+            .map(|x| &x.block)
     }
 
-    /// The `cty` type Terraform's `ConfigureProvider` config decodes under. An
-    /// empty object when the provider declares no configuration.
-    pub(crate) fn provider_config_ty(&self) -> Type {
-        self.config_ty
-            .clone()
-            .unwrap_or_else(|| Type::Object(Vec::new()))
+    /// The provider config block; empty when the provider declares none.
+    pub(crate) fn provider_block(&self) -> &Block {
+        const EMPTY: &Block = &Block {
+            attributes: Vec::new(),
+            nested_blocks: Vec::new(),
+        };
+        self.schema.provider.as_ref().unwrap_or(EMPTY)
     }
 
     /// Validate the decoded provider `config`, returning any diagnostics. Runs in
@@ -490,6 +508,7 @@ pub struct ProviderBuilder<M = ()> {
     state_stores: StateStoreMap,
     actions: ActionMap,
     functions: FunctionMap,
+    validators: Validators,
     factories: Vec<(String, ResourceFactory<M>)>,
     data_factories: Vec<(String, DataSourceFactory<M>)>,
     ephemeral_factories: Vec<(String, EphemeralFactory<M>)>,
@@ -514,6 +533,7 @@ impl<M> Default for ProviderBuilder<M> {
             state_stores: HashMap::new(),
             actions: HashMap::new(),
             functions: HashMap::new(),
+            validators: HashMap::new(),
             factories: Vec::new(),
             data_factories: Vec::new(),
             ephemeral_factories: Vec::new(),
@@ -531,7 +551,7 @@ impl<M> Default for ProviderBuilder<M> {
 impl<M: Send + Sync + 'static> ProviderBuilder<M> {
     /// Set the provider-level configuration block type.
     pub fn provider_config<T: Facet<'static>>(mut self) -> Self {
-        match reflect_block::<T>() {
+        match reflect_config_block::<T>() {
             Ok(block) => self.provider = Some(block),
             Err(source) => self.record("provider", source),
         }
@@ -551,6 +571,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
             Ok(mut resource) => {
                 resource.version = R::SCHEMA_VERSION;
                 self.schema.resources.push(resource);
+                self.validator(Kind::Resource, &name, validate_resource::<R>);
                 self.resources
                     .insert(name, ResourceAdapter::erased(handler));
             }
@@ -576,6 +597,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
             Ok(mut resource) => {
                 resource.version = R::SCHEMA_VERSION;
                 self.schema.resources.push(resource);
+                self.validator(Kind::Resource, &name, validate_resource::<R>);
                 let make: ResourceFactory<M> =
                     Box::new(move |meta: Arc<M>| ResourceAdapter::erased(factory(meta)));
                 self.factories.push((name, make));
@@ -594,9 +616,10 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
     /// identifier when none is given.
     pub fn data_source<D: DataSource>(mut self, handler: D) -> Self {
         let name = data_source_name::<D::Model>();
-        match reflect_data_source::<D::Model>(name.clone()) {
+        match reflect_data_source::<D::Query, D::Model>(name.clone()) {
             Ok(data_source) => {
                 self.schema.data_sources.push(data_source);
+                self.validator(Kind::DataSource, &name, validate_data_source::<D>);
                 self.data_sources
                     .insert(name, DataSourceAdapter::erased(handler));
             }
@@ -618,9 +641,10 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         F: Fn(Arc<M>) -> D + Send + Sync + 'static,
     {
         let name = data_source_name::<D::Model>();
-        match reflect_data_source::<D::Model>(name.clone()) {
+        match reflect_data_source::<D::Query, D::Model>(name.clone()) {
             Ok(data_source) => {
                 self.schema.data_sources.push(data_source);
+                self.validator(Kind::DataSource, &name, validate_data_source::<D>);
                 let make: DataSourceFactory<M> =
                     Box::new(move |meta: Arc<M>| DataSourceAdapter::erased(factory(meta)));
                 self.data_factories.push((name, make));
@@ -631,7 +655,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
     }
 
     /// Register a **plural** data source with its `handler`: a lookup by
-    /// `search_key(shared)` fields that resolves to a `results` list. Use this for
+    /// its `Query` that resolves to a `results` list. Use this for
     /// data sources that need no provider configuration; for ones that need the
     /// configured meta, use [`ProviderBuilder::data_source_list_with`].
     ///
@@ -640,14 +664,12 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
     /// and a plural data source.
     pub fn data_source_list<D: DataSourceList>(mut self, handler: D) -> Self {
         let name = data_source_list_name::<D::Model>();
-        match reflect_data_source_list::<D::Model>(name.clone()) {
-            Ok(PluralDataSource {
-                schema,
-                shared_keys,
-            }) => {
+        match reflect_data_source_list::<D::Query, D::Model>(name.clone()) {
+            Ok(schema) => {
                 self.schema.data_sources.push(schema);
+                self.validator(Kind::DataSource, &name, validate_data_source_list::<D>);
                 self.data_sources
-                    .insert(name, DataSourceListAdapter::erased(handler, shared_keys));
+                    .insert(name, DataSourceListAdapter::erased(handler));
             }
             Err(source) => self.record(name, source),
         }
@@ -668,15 +690,12 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         F: Fn(Arc<M>) -> D + Send + Sync + 'static,
     {
         let name = data_source_list_name::<D::Model>();
-        match reflect_data_source_list::<D::Model>(name.clone()) {
-            Ok(PluralDataSource {
-                schema,
-                shared_keys,
-            }) => {
+        match reflect_data_source_list::<D::Query, D::Model>(name.clone()) {
+            Ok(schema) => {
                 self.schema.data_sources.push(schema);
-                let make: DataSourceFactory<M> = Box::new(move |meta: Arc<M>| {
-                    DataSourceListAdapter::erased(factory(meta), shared_keys.clone())
-                });
+                self.validator(Kind::DataSource, &name, validate_data_source_list::<D>);
+                let make: DataSourceFactory<M> =
+                    Box::new(move |meta: Arc<M>| DataSourceListAdapter::erased(factory(meta)));
                 self.data_factories.push((name, make));
             }
             Err(source) => self.record(name, source),
@@ -699,6 +718,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_ephemeral::<E::Model>(name.clone()) {
             Ok(ephemeral) => {
                 self.schema.ephemeral_resources.push(ephemeral);
+                self.validator(Kind::Ephemeral, &name, validate_ephemeral::<E>);
                 self.ephemerals
                     .insert(name, EphemeralAdapter::erased(handler));
             }
@@ -723,6 +743,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_ephemeral::<E::Model>(name.clone()) {
             Ok(ephemeral) => {
                 self.schema.ephemeral_resources.push(ephemeral);
+                self.validator(Kind::Ephemeral, &name, validate_ephemeral::<E>);
                 let make: EphemeralFactory<M> =
                     Box::new(move |meta: Arc<M>| EphemeralAdapter::erased(factory(meta)));
                 self.ephemeral_factories.push((name, make));
@@ -747,6 +768,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_list_resource::<L::Model, L::Config>(name.clone()) {
             Ok(list) => {
                 self.schema.list_resources.push(list);
+                self.validator(Kind::ListResource, &name, validate_list_resource::<L>);
                 self.list_resources
                     .insert(name, ListResourceAdapter::erased(handler));
             }
@@ -771,6 +793,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_list_resource::<L::Model, L::Config>(name.clone()) {
             Ok(list) => {
                 self.schema.list_resources.push(list);
+                self.validator(Kind::ListResource, &name, validate_list_resource::<L>);
                 let make: ListResourceFactory<M> =
                     Box::new(move |meta: Arc<M>| ListResourceAdapter::erased(factory(meta)));
                 self.list_factories.push((name, make));
@@ -793,6 +816,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_state_store::<S::Config>(name.clone()) {
             Ok(store) => {
                 self.schema.state_stores.push(store);
+                self.validator(Kind::StateStore, &name, validate_state_store::<S>);
                 self.state_stores
                     .insert(name, StateStoreAdapter::erased(handler));
             }
@@ -816,6 +840,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_state_store::<S::Config>(name.clone()) {
             Ok(store) => {
                 self.schema.state_stores.push(store);
+                self.validator(Kind::StateStore, &name, validate_state_store::<S>);
                 let make: StateStoreFactory<M> =
                     Box::new(move |meta: Arc<M>| StateStoreAdapter::erased(factory(meta)));
                 self.state_store_factories.push((name, make));
@@ -837,6 +862,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_action::<A::Config>(name.clone()) {
             Ok(action) => {
                 self.schema.actions.push(action);
+                self.validator(Kind::Action, &name, validate_action::<A>);
                 self.actions.insert(name, ActionAdapter::erased(handler));
             }
             Err(source) => self.record(name, source),
@@ -859,6 +885,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         match reflect_action::<A::Config>(name.clone()) {
             Ok(action) => {
                 self.schema.actions.push(action);
+                self.validator(Kind::Action, &name, validate_action::<A>);
                 let make: ActionFactory<M> =
                     Box::new(move |meta: Arc<M>| ActionAdapter::erased(factory(meta)));
                 self.action_factories.push((name, make));
@@ -894,8 +921,8 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
         self
     }
 
-    /// Register a provider-config validation callback: a closure decoding the
-    /// provider block into `C` and returning diagnostics (errors and/or warnings,
+    /// Register a provider-config validation callback: a closure over a
+    /// [`Draft`] of the provider block returning diagnostics (errors and/or warnings,
     /// optionally pointed at an attribute via [`Diag::at`]). Runs in
     /// `ValidateProviderConfig`, before configure — so it sees the raw config and
     /// must not assume any configured state. Mirrors [`Resource::validate`] for
@@ -906,7 +933,7 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
     pub fn validate_config<C, F, Fut>(mut self, f: F) -> Self
     where
         C: Facet<'static> + Send,
-        F: Fn(C) -> Fut + Send + Sync + 'static,
+        F: Fn(Draft<C>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Diagnostics> + Send + 'static,
     {
         self.validate_config = Some(Arc::new(TypedValidateConfig {
@@ -1117,7 +1144,6 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
             return Err(err);
         }
         self.schema.provider = self.provider.take();
-        let config_ty = self.schema.provider.as_ref().map(Block::cty_type);
 
         let configure: Option<Arc<ConfigureFn>> = match self.configure.take() {
             Some(meta_fn) => {
@@ -1198,12 +1224,16 @@ impl<M: Send + Sync + 'static> ProviderBuilder<M> {
             eager_state_store: Arc::new(self.state_stores),
             eager_action: Arc::new(self.actions),
             functions: Arc::new(self.functions),
-            config_ty,
+            validators: Arc::new(self.validators),
             configure,
             configured: Arc::new(OnceCell::new()),
             dyn_configure: self.dyn_configure,
             validate_config: self.validate_config,
         })
+    }
+
+    fn validator(&mut self, kind: Kind, name: &str, validate: ValidateFn) {
+        self.validators.insert((kind, name.to_string()), validate);
     }
 
     /// Record the first error encountered (later errors are suppressed so the
@@ -1241,8 +1271,7 @@ impl ProviderBuilder<()> {
         let meta_fn: MetaFn<M> = Arc::new(move |config: Value| {
             let f = Arc::clone(&f);
             Box::pin(async move {
-                let cfg: C = from_value(&config)
-                    .map_err(|e| vec![Diag::error("decode provider config", e.to_string())])?;
+                let cfg: C = decode("decode provider config", &config)?;
                 f(cfg).await.into_configured()
             }) as BoxFuture<Result<Arc<M>, Diagnostics>>
         });
@@ -1260,6 +1289,7 @@ impl ProviderBuilder<()> {
             state_stores: self.state_stores,
             actions: self.actions,
             functions: self.functions,
+            validators: self.validators,
             factories: Vec::new(),
             data_factories: Vec::new(),
             ephemeral_factories: Vec::new(),

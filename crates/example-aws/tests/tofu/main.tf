@@ -38,12 +38,12 @@ resource "aws_locker" "test" {
 # managed bucket above (their own addresses), so they do not affect the resource
 # lifecycle assertions in the other test files.
 
-# Singular: looked up by the unique `arn` (exclusive key) -> one object.
+# Singular: looked up by the unique `arn` -> one object.
 data "aws_s3_bucket" "by_arn" {
   arn = "arn:aws:s3:::looked-up"
 }
 
-# Plural: looked up by the generic `name` (shared key) -> a `results` list.
+# Plural: looked up by the `name` -> a `results` list.
 data "aws_s3_buckets" "by_name" {
   name = "team"
 }

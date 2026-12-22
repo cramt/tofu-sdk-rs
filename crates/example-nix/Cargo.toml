@@ -23,12 +23,6 @@ terraform-runtime = { workspace = true }
 # `resource("nix_deploy")` is a struct-payload attribute whose expansion names
 # the `terraform_attrs` crate by path, so it must be a direct dependency.
 terraform-attrs = { workspace = true }
-# The `nix_build` data source uses the dynamic seam: a hand-built IR `Block`
-# (terraform-ir), the dynamic `Value`/`Type` (terraform-value), and the codec to
-# marshal the typed model (terraform-codec).
-terraform-ir = { workspace = true }
-terraform-value = { workspace = true }
-terraform-codec = { workspace = true }
 # `nix flake prefetch --json` is parsed dynamically with facet-json/facet-value.
 facet-json = { workspace = true }
 facet-value = { workspace = true }

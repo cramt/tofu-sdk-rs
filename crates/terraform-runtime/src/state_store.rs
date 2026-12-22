@@ -32,10 +32,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use facet::Facet;
-use terraform_codec::from_value;
 use terraform_value::Value;
 
-use crate::resource::{codec_diag, Diag, Diagnostics, Severity};
+use crate::builder::BoxFuture;
+use crate::draft::Draft;
+use crate::resource::{decode, Diag, Diagnostics, Severity};
 
 /// An error returned by a state store operation, surfaced to Terraform as an
 /// error diagnostic.
@@ -105,10 +106,11 @@ pub trait StateStore: Send + Sync + 'static {
     /// [`StateStoreError`] to reject bad configuration / an unreachable backend.
     async fn configure(&self, config: Self::Config) -> Result<Self::Backend, StateStoreError>;
 
-    /// Validate the configuration, returning any diagnostics. Runs in
-    /// `ValidateStateStoreConfig`, before `configure`; unset/unknown attributes
-    /// arrive as their zero value. Defaults to none.
-    async fn validate(&self, _config: Self::Config) -> Vec<Diag> {
+    /// Validate the configuration, returning any diagnostics.
+    ///
+    /// Runs before the provider is configured, so there is no `self`, and values may
+    /// still be unknown (see [`Draft`]). Defaults to no diagnostics.
+    async fn validate(_config: Draft<Self::Config>) -> Vec<Diag> {
         Vec::new()
     }
 }
@@ -183,18 +185,24 @@ impl<S: StateStore> StateStoreAdapter<S> {
     }
 }
 
+/// `S`'s validation, callable before any `S` exists.
+pub(crate) fn validate_state_store<S: StateStore>(config: Value) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => S::validate(draft).await,
+            Err(diags) => diags,
+        }
+    })
+}
+
 #[async_trait]
 impl<S: StateStore> DynStateStore for StateStoreAdapter<S> {
     async fn validate(&self, config: Value) -> Diagnostics {
-        match from_value::<S::Config>(&config) {
-            Ok(cfg) => self.inner.validate(cfg).await,
-            Err(e) => codec_diag("decode state store config for validation", e),
-        }
+        validate_state_store::<S>(config).await
     }
 
     async fn configure(&self, config: Value) -> Result<Arc<dyn DynStateBackend>, Diagnostics> {
-        let cfg: S::Config =
-            from_value(&config).map_err(|e| codec_diag("decode state store config", e))?;
+        let cfg: S::Config = decode("decode state store config", &config)?;
         let backend = self
             .inner
             .configure(cfg)

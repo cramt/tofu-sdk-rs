@@ -11,9 +11,9 @@ A clean-room Rust SDK for Terraform/OpenTofu providers. The guiding rule:
 Rust types → facet reflection → provider IR → Terraform tfplugin6 backend
 ```
 
-The **provider IR** (`terraform-ir`) is the stable, backend-agnostic contract.
-Terraform is just one emitter; keep Terraform/protocol specifics out of the IR
-and the public API.
+The **provider IR** (`terraform-ir`) speaks Terraform's concepts on purpose
+(`force_new`, state stores, `cty` types); what stays out of it, and out of the public
+API, is the wire: protobuf, msgpack, gRPC.
 
 ## Environment
 
@@ -44,8 +44,8 @@ cargo test --workspace
 ## Crate layout & dependency direction
 
 ```
-terraform-value     cty Type, dynamic Value tree, TfValue (only an optional
-                    `facet` feature to derive Facet on TfValue; off by default)
+terraform-value     cty Type, dynamic Value tree, the Computed/TfValue field types
+                    (`facet` feature: derives + `wrapper_of`; off by default)
 terraform-ir        provider IR  (depends on value only)
 terraform-attrs     the `terraform` facet attribute namespace (its own crate, see below)
 terraform-reflect   facet::Shape -> IR
@@ -54,6 +54,8 @@ terraform-tfplugin6 vendored proto + generated gRPC + IR -> Terraform schema emi
 terraform-runtime   Resource trait, gRPC service impl, planning, handshake/serve
 terraform-provider  public author-facing facade (re-exports)
 terraform-macros    reserved (empty)
+contract-provider   test fixture: one resource per runtime <-> core contract, with
+                    tests/engine.rs driving it through a real engine
 example-aws         example provider binary + the real-tofu contract tests
 example-fs          side-effecting example provider (writes resource JSON files);
                     subject of the TS iteration-sequence harness
@@ -71,13 +73,13 @@ harness/            TS (Vitest) iteration-sequence harness over example-fs:
                     workspace and asserts the JSON files the provider writes
 ```
 
-Keep `terraform-ir` free of Terraform protocol concerns. All Terraform-specific
+Keep `terraform-ir` free of wire concerns. All Terraform-specific
 mapping lives in `terraform-tfplugin6` (the "backend").
 
 ## Frontends & the dynamic seam
 
 The facet path (`terraform-reflect` + the typed `Resource`/`DataSource` traits)
-is **one frontend** over a backend-agnostic seam: the IR (`terraform-ir`), the
+is **one frontend** over a dynamic seam: the IR (`terraform-ir`), the
 dynamic `Value` (`terraform-value`), the JSON/msgpack codec (`terraform-codec`,
 incl. `encode_json`/`decode_json`), and the erased handler traits
 (`DynResource`/`DynDataSource`/`DynConfigure`). Nothing below the erasure ever
@@ -228,7 +230,7 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   `terraform_reflect::resource_name::<Model>()` — an explicit
   `#[facet(terraform::resource("aws_s3_bucket"))]`, else `snake_case` of the
   struct identifier. Because `resource("…")` now carries a payload, it is a
-  *struct-payload* attribute (like `search_key`), so any crate that writes the
+  *struct-payload* attribute, so any crate that writes the
   named form must depend on `terraform-attrs` directly (bare
   `#[facet(terraform::resource)]` still works through the re-export alone).
   Data sources work the same way: `data_source` / `data_source_with` resolve the
@@ -245,19 +247,32 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   ("begin_object_entry can only be called on DynamicValue types") on a real map.
   See `fill`'s `Def::Map` arm in `terraform-codec/src/typed.rs` (regression test:
   `decodes_map_fields_via_key_value_frames`).
+- **An attribute has one `Disposition`**, an enum in the IR, not
+  required/optional/computed/write_only flags. `Default(value)` publishes as
+  optional + computed in managed schemas and plain optional in config-only ones
+  (`SchemaRole` in `emit.rs`): core lets a planned value differ from config only on a
+  computed attribute, and rejects computed attributes in config blocks.
+- **Walk schemas through `Fields`** (`Block::fields()`). Its `children()` yields nested
+  blocks *and* nested attributes; matching on `nested_blocks` alone is how write-only
+  values inside nested attributes once went unstripped.
 - **`force_new` is a plan behavior, not a schema property** — it is reflected
   but emitted as `requires_replace` during `PlanResourceChange`, never into the
-  schema.
+  schema. It works at any depth; a change inside a collection is reported at the
+  collection's path. On a plain (non-block) struct field it is a build error.
+- **The planner decides against `config`, not `proposed_new_state`.** Only the config
+  tells "the user set this" from "carried over from prior". Defaults apply where
+  config is null; a replacement is planned from config, as a create; computed
+  attributes without a value go unknown only if something else changed (a computed
+  attribute may legitimately stay null). Inside *set* elements config can't be paired
+  up, so there a default only fills a value that is null in the proposal.
+- **Private state: plan requests carry it in `prior_private`**; `planned_private` is
+  what we return and what apply receives. Errors return it too, or core drops it.
 - **`write_only` is a schema flag *and* runtime behavior.**
-  `#[facet(terraform::write_only)]` sets `AttributeSchema.write_only` (emitted to
-  the schema; rejected alongside `computed`). The real value never persists:
-  `terraform-runtime/src/write_only.rs` `strip`s it to null from the planned
-  state (`plan.rs`) and every returned state (apply/read in `service.rs`), and
-  `merge_from_config` pulls it from the apply-time **config** into the planned
-  value so a `create`/`update` handler still sees it. All of this is gated on
-  `block_has` (no overhead when a resource has none) and lives below the typed
-  trait, so the dynamic seam / Node binding (which forwards a `writeOnly` JSON
-  flag) is unaffected.
+  `#[facet(terraform::write_only)]` requires an `Option<_>` field (prior state always
+  holds null for it). The real value never persists: `write_only.rs` `strip`s it from
+  the planned and every returned state, and `merge_from_config` pulls it from the
+  apply-time **config** into the planned value so `create`/`update` still see it. All
+  below the typed trait, so the Node binding needs nothing special.
 - **Nested blocks come only from `#[facet(terraform::block)]`.** A field without
   it that happens to be a struct/`Vec<struct>` stays an *object/list attribute*
   (assigned with `=`); the marker is what makes `terraform-reflect` emit a
@@ -275,31 +290,39 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   of collapsing it to an object attribute; the **plural** projection still renders
   it as an object attribute inside the computed `results` `list(object(...))`,
   since a repeated HCL block can't be a list element.
-- **Decode of `Unknown`/null-on-non-`Option` → the type's zero value.** Plain
-  Rust types can't hold "unknown"; resource handlers fill computed fields, so
-  this is fine in practice. Use **`TfValue<T>`** (`terraform-value`, re-exported
-  as `terraform_provider::TfValue`) for a field that must preserve the
-  known/unknown/null distinction through decode — it's special-cased by type
-  identifier in `terraform-codec` (`fill_tfvalue`/`tfvalue_to_value`) and
-  `terraform-reflect` (`tfvalue_inner`, maps to the inner `T`'s cty type as a
-  nullable attribute). The `Facet` derive on `TfValue` is gated behind
-  terraform-value's optional `facet` feature (codec/reflect enable it).
+- **Decoding is strict.** An unknown, a null on a non-`Option`, or an integer that
+  doesn't fit is a `TypedError` with the attribute's path, never a zero value. The
+  types that hold an unknown are `Computed<T>` (provider-produced; the type *is* the
+  computed disposition, there is no marker) and `TfValue<T>`, recognized by
+  `terraform_value::wrapper_of`. Null into `Computed<T>` means "not produced yet";
+  into `Computed<Option<T>>` it is a value.
+- **Hooks that run before values are known take a `Draft<M>`** (`draft.rs`):
+  `validate`, `modify_plan`, an action's `plan`. `complete()` or per-field `get()`.
+- **`validate` has no `self`** in any typed trait. It is registered as a function
+  pointer (`Provider::validator`) at build time, so meta-backed handlers are
+  validated before `ConfigureProvider`.
+- **A `Computed` a handler leaves unknown is an error** after create/update, data
+  source read and ephemeral open. In read/import/upgrade/move results it becomes
+  null, which is how state spells "no value (yet)".
+- **Failures keep state.** `ResourceCtx::checkpoint` records progress in the ctx sink,
+  so it survives an `Err`, a panic and a timeout alike; without one, state stays at
+  prior. The TS `ctx.checkpoint` survives a throw, but not a timeout/cancel (the addon
+  has stopped listening).
 - **Attribute defaults** come from `#[facet(terraform::default("…"))]` (a
-  struct-payload attr → its consumer crate needs `terraform-attrs` directly). The
-  literal is parsed against the attribute's cty type in `reader.rs::field_default`
-  and applied by the planner to unset optional attributes; defaults are **not**
-  emitted into the schema (Terraform has no schema-level default). Note IR types
-  are now `PartialEq` but **not `Eq`** (an `AttributeSchema.default` holds a
-  `Value`, hence `f64`).
+  struct-payload attr → its consumer crate needs `terraform-attrs` directly), parsed
+  against the attribute's cty type (a bad literal is a build error). The field can be a
+  plain `T`. Also applied to data source, ephemeral and config-only blocks when the
+  service decodes them (`decode_config`). TS: `z.default(…)`. IR types are `PartialEq`
+  but **not `Eq`** (a default holds a `Value`, hence `f64`).
 - **`Resource::modify_plan`** runs after the mechanical plan and returns
   `PlanModifications` — attribute **`Path`s** to force-replace / mark unknown
   (`Path::root().attribute(..).index(..).key(..)`; a bare `&str`/`String` is the
   top-level case via `From`). `apply_modifications` (`plan.rs`) walks the planned
   `Value` along each path (`set_at_path`; unresolvable steps are no-ops) and emits
   protocol `AttributePath`s for replacements. The `DynResource::modify_plan`
-  signature still passes `Value`s, so it stays a defaulted seam method — the Node
-  binding and other seam implementors need no change. (Read the known/unknown/null
-  distinction inside `modify_plan` by typing the field `TfValue<T>`.)
+  signature still passes `Value`s, so it stays a defaulted seam method. It is not
+  called for a destroy. `keep_prior` paths are applied to the planner's *inputs* and
+  the plan is redone, so a replacement only they caused goes away too.
 - **Resource identity** is a type-driven projection: `#[facet(terraform::identity)]`
   on a field (it keeps its normal disposition) adds it to the resource's
   `IdentitySchema` (`reflect_resource` → `emit_identity_schemas`). The runtime
@@ -408,7 +431,7 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
 
 Authors implement the async `Resource` trait over a `#[derive(Facet)]` `Model`
 (`create` required; `read`/`update`/`delete` have defaults). Every handler takes
-`ctx: &mut Ctx` (`ctx.rs`) — success-path warnings (`ctx.warn`), per-resource
+a `Ctx` (`ctx.rs`; `create`/`update` get a `ResourceCtx<Model>` that derefs to it) — success-path warnings (`ctx.warn`), per-resource
 private state (`ctx.private` / `ctx.set_private`), and cancellation
 (`ctx.is_cancelled` / `ctx.cancelled`). The runtime wraps each handler in an
 erased `DynResource` (`resource.rs`) that decodes the dynamic `Value` into the
@@ -425,28 +448,13 @@ dynamic-seam frontends need no change; they just don't see a `Ctx`. A handler
 called outside a dispatch (a direct unit test) gets a detached `Ctx` (outputs go
 nowhere, never cancelled, no private state).
 
-Data sources mirror this, and can be **projected from the same `Model` as the
-resource** (mark the struct `#[facet(terraform::resource)]` *and*
-`#[facet(terraform::data_source)]`). Which fields are lookup inputs is driven by
-`#[facet(terraform::search_key(exclusive|shared))]`, decoded from a struct
-payload (`terraform_attrs::SearchKey`) — the one structured attribute, so a
-consumer that uses it needs `terraform-attrs` as a direct dependency (facet's
-struct-payload codegen names the crate by path; unit attrs go through the
-`terraform_provider::terraform` re-export). The reflection projections live in
-`terraform-reflect` (`reflect_data_source` / `reflect_data_source_list`):
-
-- **`search_key(exclusive)`** → unique key, a lookup yields one object. Singular
-  data source: the exclusive keys are required inputs, every other field is
-  computed. Author implements `DataSource` (`read -> Model`), registered with
-  `data_source` / `data_source_with`.
-- **`search_key(shared)`** → generic key, a lookup yields many. Plural data
-  source: the shared keys are optional inputs plus a computed
-  `results = list(object(<model>))`. Author implements `DataSourceList`
-  (`list -> Vec<Model>`), registered with `data_source_list` /
-  `data_source_list_with`; the adapter assembles the `{inputs…, results}`
-  wrapper. A field's data-source role is independent of its resource
-  disposition — e.g. a `computed` resource field (an arn) can be the exclusive
-  input of its data source.
+Data sources mirror this with two types: `Query` (the inputs, dispositions read off
+its fields like any config) and `Model` (what comes back, possibly the resource's).
+`reflect_data_source::<Query, Model>` makes every other model field computed and
+rejects a query field the model lacks, since state must echo it.
+`reflect_data_source_list` publishes `Query` plus a computed
+`results = list(object(<model>))`; there the query can hold filters the model has no
+field for.
 
 **Provider-defined functions** (`function.rs`) are pure: an author implements
 `Function` over a `Params` struct (fields = ordered positional parameters) and an
@@ -484,7 +492,7 @@ RPCs (`Open`/`Renew`/`Close`/`ValidateEphemeralResourceConfig`, all wired in
 `service.rs`). An author implements the typed `Ephemeral` trait
 (`open`/`renew`/`close`/`validate`) over a `#[facet(terraform::ephemeral("name"))]`
 model — `reflect_ephemeral` projects it like a resource block (plain fields are
-config inputs, `computed` fields the result `open` fills; there's no version, no
+config inputs, `Computed` fields the result `open` fills; there's no version, no
 drift, no search keys). Registered with `ProviderBuilder::ephemeral` /
 `ephemeral_with` / `dyn_ephemeral` (mirroring resources/data sources, incl. the
 meta-backed factory + dynamic seam). Gotchas worth knowing before touching this:
@@ -620,22 +628,26 @@ Gotchas:
 
 ## Testing approach
 
-Three layers, deliberately:
+Five layers, deliberately:
 
 1. **Logic via direct trait calls** — the generated gRPC service is an ordinary
    async trait, so tests construct `ProviderService` and call methods directly
    (no socket/client). See `terraform-runtime/tests/service.rs`.
-2. **Native `tofu test` e2e suite** — the lifecycle is driven by the engine's
+2. **Engine contracts** — `contract-provider/tests/engine.rs` (TS:
+   `packages/tofu-sdk/test/contract.test.mjs`). When something depends on how core
+   reacts to a plan or a failure, add it here: a service test can only encode what we
+   *assume* core does.
+3. **Native `tofu test` e2e suite** — the lifecycle is driven by the engine's
    own test framework. The `.tftest.hcl` files in `example-aws/tests/tofu/`
    hold the real `run`/`assert` blocks (apply/plan, computed values, provider
    config, `force_new` replacement); `tofu test` performs real apply/destroy
    cycles through the plugin protocol. `example-aws/tests/tofu_test.rs` is a
    thin runner that lays out the `dev_overrides` workspace and shells out to
    `tofu test` so the suite runs under `cargo test --workspace`.
-3. **Schema contract test** — `example-aws/tests/tofu_schema.rs` parses
+4. **Schema contract test** — `example-aws/tests/tofu_schema.rs` parses
    `providers schema -json` (the native test framework only asserts plan/apply
    state, not schema, so this stays a Rust test).
-4. **TS iteration-sequence harness** (`harness/`, Vitest) — drives `example-fs`
+5. **TS iteration-sequence harness** (`harness/`, Vitest) — drives `example-fs`
    over a sequence of config folders that share one local-backend state file,
    asserting the JSON files the provider writes after each apply. This is the
    place to cover multi-step lifecycles (create → update → replace → delete)
@@ -643,7 +655,7 @@ Three layers, deliberately:
    Run with `cd harness && pnpm install && pnpm test` inside the dev shell. See
    `harness/README.md`.
 
-The three engine-backed layers **require `tofu` or `terraform` on `PATH`** (the
+The engine-backed layers **require `tofu` or `terraform` on `PATH`** (the
 dev shell provides it) and are the source of truth for protocol compatibility.
 The shared `dev_overrides` workspace plumbing lives in `tests/common/mod.rs`
 (Rust) and `harness/src/harness.ts` (TS).

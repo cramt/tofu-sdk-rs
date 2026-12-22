@@ -1,14 +1,14 @@
 //! Provider semantic intermediate representation (IR).
 //!
-//! This is the **stable internal contract** of the SDK. Rust types are reflected
-//! into this IR, and backends (Terraform first, others later) are emitted *from*
-//! it. The IR intentionally knows nothing about the Terraform plugin protocol,
-//! `cty` JSON, msgpack, or gRPC — it only speaks [`terraform_value::Type`] and a
-//! small vocabulary of provider concepts.
+//! This is the SDK's internal contract: frontends (facet reflection, the Node
+//! binding) produce it, and the runtime and the `tfplugin6` emitter consume it. It
+//! speaks *Terraform's* concepts (resources, state stores, `force_new`, `cty`
+//! types) on purpose. What it leaves out is the wire: protobuf, msgpack and gRPC.
 //!
 //! ```text
-//! Rust types  ->  facet reflection  ->  [this IR]  ->  Terraform schema emitter
-//!                                                  ->  (future) TS / Ruby / WASM
+//! Rust types ─ facet reflection ─┐
+//!                                ├─► [this IR] ─► planner, codec, tfplugin6
+//! Zod types ─── Node binding ────┘
 //! ```
 
 use terraform_value::{ObjectAttr, Type, Value};
@@ -17,7 +17,7 @@ use terraform_value::{ObjectAttr, Type, Value};
 /// and data source it exposes.
 ///
 /// These IR types are `PartialEq` but not `Eq`: an [`AttributeSchema`] can carry
-/// a `default` [`Value`], whose `Number` may be a float (no total equality).
+/// a default [`Value`], whose `Number` may be a float (no total equality).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProviderSchema {
     /// Provider-level configuration block (e.g. credentials, region).
@@ -202,8 +202,7 @@ pub struct ActionSchema {
 
 /// A configuration block: a flat set of attributes plus any nested blocks.
 ///
-/// Mirrors the Terraform notion of a schema block, but without any protocol
-/// encoding concerns.
+/// Mirrors the Terraform notion of a schema block.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Block {
     /// Scalar / collection attributes declared directly on this block.
@@ -212,7 +211,48 @@ pub struct Block {
     pub nested_blocks: Vec<NestedBlock>,
 }
 
+/// The contents of a [`Block`] or a [`NestedType`], so a walk over a schema
+/// handles both the same way instead of forgetting one of them.
+#[derive(Debug, Clone, Copy)]
+pub struct Fields<'a> {
+    /// Attributes declared at this level.
+    pub attributes: &'a [AttributeSchema],
+    /// Nested blocks at this level (always empty inside a nested attribute).
+    pub nested_blocks: &'a [NestedBlock],
+}
+
+impl<'a> Fields<'a> {
+    /// Every structured child: nested blocks and nested attributes.
+    pub fn children(self) -> impl Iterator<Item = (&'a str, NestingMode, Fields<'a>)> {
+        let attributes = self.attributes.iter().filter_map(|a| {
+            let nested = a.nested_type.as_ref()?;
+            Some((a.name.as_str(), nested.nesting, nested.fields()))
+        });
+        let blocks = self
+            .nested_blocks
+            .iter()
+            .map(|b| (b.name.as_str(), b.nesting, b.block.fields()));
+        attributes.chain(blocks)
+    }
+
+    /// The first attribute at any depth matching `pred`.
+    pub fn find(self, pred: &dyn Fn(&AttributeSchema) -> bool) -> Option<&'a AttributeSchema> {
+        self.attributes
+            .iter()
+            .find(|a| pred(a))
+            .or_else(|| self.children().find_map(|(_, _, child)| child.find(pred)))
+    }
+}
+
 impl Block {
+    /// This block's contents, for schema walks.
+    pub fn fields(&self) -> Fields<'_> {
+        Fields {
+            attributes: &self.attributes,
+            nested_blocks: &self.nested_blocks,
+        }
+    }
+
     /// The `cty` object type a value of this block takes on the wire.
     ///
     /// Used to drive the value codec for this block's `DynamicValue`s. An
@@ -225,7 +265,7 @@ impl Block {
             .map(|a| ObjectAttr {
                 name: a.name.clone(),
                 ty: a.ty.clone(),
-                optional: !a.required,
+                optional: !a.disposition.is_required(),
             })
             .collect();
 
@@ -257,29 +297,15 @@ pub struct AttributeSchema {
     pub ty: Type,
     /// Human-readable description (typically from doc comments).
     pub description: Option<String>,
-    /// The caller must set this attribute.
-    pub required: bool,
-    /// The caller may set this attribute.
-    pub optional: bool,
-    /// The provider computes this attribute (may be unknown during plan).
-    pub computed: bool,
+    /// Who sets the attribute, and what happens when the caller does not.
+    pub disposition: Disposition,
     /// The value is sensitive and should be redacted in UI/logs.
     pub sensitive: bool,
-    /// The value is supplied at apply time but is never persisted to state — a
-    /// write-only input (e.g. a secret). The runtime nulls it out of every
-    /// returned state and the planned state; the real value reaches a handler
-    /// only through the apply-time config. Mutually exclusive with `computed`.
-    pub write_only: bool,
     /// Changing this attribute forces resource replacement.
     pub force_new: bool,
     /// If set, the attribute is deprecated; the string is the message shown to
     /// users (may be empty). `None` means not deprecated.
     pub deprecated: Option<String>,
-    /// A default value applied during planning when the caller leaves an
-    /// optional attribute unset (null). Not emitted into the Terraform schema —
-    /// Terraform has no schema-level default; the provider applies it in the
-    /// planner.
-    pub default: Option<Value>,
     /// A structured object/collection whose *inner* attributes each carry their
     /// own dispositions (`computed`/`optional`/`sensitive`/…) — a Terraform
     /// **nested attribute** (`foo = { … }` / `foo = [{ … }]`), distinct from a
@@ -292,21 +318,77 @@ pub struct AttributeSchema {
 }
 
 impl AttributeSchema {
-    /// Create an attribute with all flags cleared.
-    pub fn new(name: impl Into<String>, ty: Type) -> Self {
+    /// Create an attribute with no extra flags.
+    pub fn new(name: impl Into<String>, ty: Type, disposition: Disposition) -> Self {
         AttributeSchema {
             name: name.into(),
             ty,
             description: None,
-            required: false,
-            optional: false,
-            computed: false,
+            disposition,
             sensitive: false,
-            write_only: false,
             force_new: false,
             deprecated: None,
-            default: None,
             nested_type: None,
+        }
+    }
+}
+
+/// Who sets an attribute. An enum rather than `required`/`optional`/`computed`/
+/// `write_only` flags, because most combinations of those are schemas Terraform
+/// rejects.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Disposition {
+    /// The caller must set it.
+    Required {
+        /// Supplied at apply time, never persisted: the runtime nulls it out of
+        /// every planned and returned state, and handlers get it from config.
+        write_only: bool,
+    },
+    /// The caller may set it; unset stays null.
+    Optional {
+        /// See [`Disposition::Required`].
+        write_only: bool,
+    },
+    /// Only the provider sets it.
+    Computed,
+    /// The caller may set it, otherwise the provider does.
+    OptionalComputed,
+    /// The caller may set it, otherwise the SDK fills in this value. Terraform has
+    /// no schema-level default, so managed schemas publish this as
+    /// optional + computed (a planned value may only differ from config on a
+    /// computed attribute).
+    Default(Value),
+}
+
+impl Disposition {
+    /// [`Disposition::Required`], persisted.
+    pub const REQUIRED: Self = Disposition::Required { write_only: false };
+    /// [`Disposition::Optional`], persisted.
+    pub const OPTIONAL: Self = Disposition::Optional { write_only: false };
+
+    /// Whether the caller must set the attribute.
+    pub fn is_required(&self) -> bool {
+        matches!(self, Disposition::Required { .. })
+    }
+
+    /// Whether the provider produces the value when the caller does not.
+    pub fn is_provider_filled(&self) -> bool {
+        matches!(self, Disposition::Computed | Disposition::OptionalComputed)
+    }
+
+    /// Whether the value is never persisted.
+    pub fn is_write_only(&self) -> bool {
+        matches!(
+            self,
+            Disposition::Required { write_only: true } | Disposition::Optional { write_only: true }
+        )
+    }
+
+    /// The SDK-supplied default, if any.
+    pub fn default_value(&self) -> Option<&Value> {
+        match self {
+            Disposition::Default(value) => Some(value),
+            _ => None,
         }
     }
 }
@@ -324,6 +406,16 @@ pub struct NestedType {
     /// The inner attributes, each carrying its own required/optional/computed/…
     /// flags (and possibly their own `nested_type`, recursively).
     pub attributes: Vec<AttributeSchema>,
+}
+
+impl NestedType {
+    /// This nested attribute's contents, for schema walks.
+    pub fn fields(&self) -> Fields<'_> {
+        Fields {
+            attributes: &self.attributes,
+            nested_blocks: &[],
+        }
+    }
 }
 
 /// How a nested block may be repeated.

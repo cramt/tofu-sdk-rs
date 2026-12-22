@@ -1,7 +1,7 @@
 //! Emitter: provider IR -> Terraform `tfplugin6` schema.
 //!
 //! This is the "Terraform backend" referenced by the architecture: it is the
-//! only place that knows how the backend-agnostic [`terraform_ir`] maps onto the
+//! only place that knows how the [`terraform_ir`] maps onto the
 //! Terraform protocol. Notably, `force_new` is **not** emitted here — it is a
 //! planning behavior (`RequiresReplace`), not a schema property, and is consumed
 //! by the planning engine in a later phase.
@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use terraform_ir::{
-    AttributeSchema, Block, FunctionSignature, IdentityAttribute, IdentitySchema, NestedBlock,
-    NestedType, NestingMode, Parameter, ProviderSchema,
+    AttributeSchema, Block, Disposition, FunctionSignature, IdentityAttribute, IdentitySchema,
+    NestedBlock, NestedType, NestingMode, Parameter, ProviderSchema,
 };
 
 use crate::tfplugin6::{
@@ -20,11 +20,24 @@ use crate::tfplugin6::{
 };
 
 /// Lower an IR [`Block`] into a complete [`tfplugin6::Schema`] at `version`.
-pub fn emit_schema(block: &Block, version: i64) -> tfplugin6::Schema {
+pub fn emit_schema(block: &Block, version: i64, role: SchemaRole) -> tfplugin6::Schema {
     tfplugin6::Schema {
         version,
-        block: Some(emit_block(block)),
+        block: Some(emit_block(block, role)),
     }
+}
+
+/// What a schema describes, which decides how an SDK-supplied default is
+/// published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaRole {
+    /// State is produced from it (resources, data sources, ephemerals). Terraform
+    /// only lets a computed attribute differ from config, so a default is
+    /// optional + computed.
+    Managed,
+    /// Configuration only (provider, list, state store, action). Terraform rejects
+    /// computed attributes here, so a default is just optional.
+    Config,
 }
 
 /// Lower a whole [`ProviderSchema`] into a `GetProviderSchema` response.
@@ -39,36 +52,56 @@ pub fn emit_provider_schema(schema: &ProviderSchema) -> get_provider_schema::Res
     let provider = schema
         .provider
         .as_ref()
-        .map(|b| emit_schema(b, 0))
-        .unwrap_or_else(|| emit_schema(&Block::default(), 0));
+        .map(|b| emit_schema(b, 0, SchemaRole::Config))
+        .unwrap_or_else(|| emit_schema(&Block::default(), 0, SchemaRole::Config));
 
     get_provider_schema::Response {
         provider: Some(provider),
         resource_schemas: schema
             .resources
             .iter()
-            .map(|r| (r.name.clone(), emit_schema(&r.block, r.version)))
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    emit_schema(&r.block, r.version, SchemaRole::Managed),
+                )
+            })
             .collect(),
         data_source_schemas: schema
             .data_sources
             .iter()
-            .map(|d| (d.name.clone(), emit_schema(&d.block, 0)))
+            .map(|d| {
+                (
+                    d.name.clone(),
+                    emit_schema(&d.block, 0, SchemaRole::Managed),
+                )
+            })
             .collect(),
         functions: emit_functions(schema),
         ephemeral_resource_schemas: schema
             .ephemeral_resources
             .iter()
-            .map(|e| (e.name.clone(), emit_schema(&e.block, 0)))
+            .map(|e| {
+                (
+                    e.name.clone(),
+                    emit_schema(&e.block, 0, SchemaRole::Managed),
+                )
+            })
             .collect(),
         list_resource_schemas: schema
             .list_resources
             .iter()
-            .map(|l| (l.name.clone(), emit_schema(&l.config, 0)))
+            .map(|l| {
+                (
+                    l.name.clone(),
+                    emit_schema(&l.config, 0, SchemaRole::Config),
+                )
+            })
             .collect(),
         state_store_schemas: schema
             .state_stores
             .iter()
-            .map(|s| (s.name.clone(), emit_schema(&s.block, 0)))
+            .map(|s| (s.name.clone(), emit_schema(&s.block, 0, SchemaRole::Config)))
             .collect(),
         action_schemas: schema
             .actions
@@ -77,7 +110,7 @@ pub fn emit_provider_schema(schema: &ProviderSchema) -> get_provider_schema::Res
                 (
                     a.name.clone(),
                     tfplugin6::ActionSchema {
-                        schema: Some(emit_schema(&a.block, 0)),
+                        schema: Some(emit_schema(&a.block, 0, SchemaRole::Config)),
                     },
                 )
             })
@@ -238,11 +271,19 @@ pub fn server_capabilities() -> ServerCapabilities {
 }
 
 /// Lower an IR [`Block`] into a [`schema::Block`].
-pub fn emit_block(block: &Block) -> schema::Block {
+pub fn emit_block(block: &Block, role: SchemaRole) -> schema::Block {
     schema::Block {
         version: 0,
-        attributes: block.attributes.iter().map(emit_attribute).collect(),
-        block_types: block.nested_blocks.iter().map(emit_nested_block).collect(),
+        attributes: block
+            .attributes
+            .iter()
+            .map(|a| emit_attribute(a, role))
+            .collect(),
+        block_types: block
+            .nested_blocks
+            .iter()
+            .map(|b| emit_nested_block(b, role))
+            .collect(),
         description: String::new(),
         description_kind: StringKind::Plain as i32,
         deprecated: false,
@@ -255,37 +296,48 @@ pub fn emit_block(block: &Block) -> schema::Block {
 ///
 /// The attribute's `cty` type is serialized to the JSON type-constraint encoding
 /// Terraform expects in the `type` field.
-fn emit_attribute(attr: &AttributeSchema) -> schema::Attribute {
+fn emit_attribute(attr: &AttributeSchema, role: SchemaRole) -> schema::Attribute {
     // A nested attribute declares its structure via `nested_type` (so inner
     // dispositions carry); Terraform derives the implied `cty` type from it, so
     // the `type` field is left empty — mirroring terraform-plugin-framework.
-    let nested_type = attr.nested_type.as_ref().map(emit_object);
+    let nested_type = attr.nested_type.as_ref().map(|n| emit_object(n, role));
     let r#type = if nested_type.is_some() {
         Vec::new()
     } else {
         attr.ty.to_cty_json_bytes()
+    };
+    let (required, optional, computed) = match &attr.disposition {
+        Disposition::Required { .. } => (true, false, false),
+        Disposition::Optional { .. } => (false, true, false),
+        Disposition::Computed => (false, false, true),
+        Disposition::OptionalComputed => (false, true, true),
+        Disposition::Default(_) => (false, true, role == SchemaRole::Managed),
     };
     schema::Attribute {
         name: attr.name.clone(),
         r#type,
         nested_type,
         description: attr.description.clone().unwrap_or_default(),
-        required: attr.required,
-        optional: attr.optional,
-        computed: attr.computed,
+        required,
+        optional,
+        computed,
         sensitive: attr.sensitive,
         description_kind: StringKind::Plain as i32,
         deprecated: attr.deprecated.is_some(),
-        write_only: attr.write_only,
+        write_only: attr.disposition.is_write_only(),
         deprecation_message: attr.deprecated.clone().unwrap_or_default(),
     }
 }
 
 /// Lower an IR [`NestedType`] into a [`schema::Object`] (the protocol's nested
 /// attribute type). Inner attributes recurse through [`emit_attribute`].
-fn emit_object(nested: &NestedType) -> schema::Object {
+fn emit_object(nested: &NestedType, role: SchemaRole) -> schema::Object {
     schema::Object {
-        attributes: nested.attributes.iter().map(emit_attribute).collect(),
+        attributes: nested
+            .attributes
+            .iter()
+            .map(|a| emit_attribute(a, role))
+            .collect(),
         nesting: object_nesting_mode(nested.nesting) as i32,
         // `min_items`/`max_items` are deprecated in the protocol (never used for
         // validation); leave them at their zero default.
@@ -305,10 +357,10 @@ fn object_nesting_mode(mode: NestingMode) -> schema::object::NestingMode {
 }
 
 /// Lower an IR [`NestedBlock`] into a [`schema::NestedBlock`].
-fn emit_nested_block(nested: &NestedBlock) -> schema::NestedBlock {
+fn emit_nested_block(nested: &NestedBlock, role: SchemaRole) -> schema::NestedBlock {
     schema::NestedBlock {
         type_name: nested.name.clone(),
-        block: Some(emit_block(&nested.block)),
+        block: Some(emit_block(&nested.block, role)),
         nesting: nesting_mode(nested.nesting) as i32,
         min_items: nested.min_items,
         max_items: nested.max_items,

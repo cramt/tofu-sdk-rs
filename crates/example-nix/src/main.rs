@@ -23,16 +23,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use facet::Facet;
-use terraform_codec::{from_value, to_value};
-use terraform_ir::{AttributeSchema, Block};
 use terraform_provider::terraform;
 use terraform_runtime::{
-    async_trait, serve, Ctx, Diag, Diagnostics, DynDataSource, Provider, Resource, ResourceError,
+    async_trait, serve, Computed, Ctx, DataSource, DataSourceError, Diag, Draft, Provider,
+    Resource, ResourceCtx, ResourceError, TfValue,
 };
-use terraform_value::{Type, Value};
 use tokio::process::Command;
 
 /// Experimental-features flag passed to every `nix` invocation, so the provider
@@ -79,16 +76,9 @@ fn first_line(output: &str) -> Option<String> {
 // nix_build — build a flake attribute, expose its store path.
 // ---------------------------------------------------------------------------
 
-/// The `nix_build` data source model. `flake`/`attr` are inputs, `special_args`
-/// an optional input, `out_path`/`drv_path` the computed outputs.
-///
-/// It uses the **dynamic seam** (a hand-built [`Block`] + [`DynDataSource`])
-/// rather than reflection, because the typed data-source projection only allows
-/// *required* inputs (search keys) — and `special_args` must be optional. The
-/// codec ([`from_value`]/[`to_value`]) still marshals this plain struct, so the
-/// handler stays typed.
+/// What to build.
 #[derive(Facet)]
-struct NixBuild {
+struct NixBuildQuery {
     /// Flake reference: `"."`, an absolute path, or e.g. `github:owner/repo`.
     flake: String,
     /// Attribute path within the flake to build, e.g.
@@ -99,40 +89,20 @@ struct NixBuild {
     /// `extendModules { specialArgs = …; }`; only valid when `attr` selects a
     /// `nixosConfigurations.<name>.config.…` output.
     special_args: Option<String>,
-    /// The realised output store path (`/nix/store/…`).
-    out_path: String,
-    /// The derivation path (`/nix/store/….drv`) that produced `out_path`.
-    /// Best-effort: empty if it can't be resolved.
-    drv_path: String,
 }
 
-/// The hand-built schema for `nix_build` (see [`NixBuild`] for why it isn't
-/// reflected).
-fn nix_build_block() -> Block {
-    let attr = |name: &str, required: bool, computed: bool| AttributeSchema {
-        name: name.to_string(),
-        ty: Type::String,
-        description: None,
-        required,
-        optional: !required && !computed,
-        computed,
-        sensitive: false,
-        write_only: false,
-        force_new: false,
-        deprecated: None,
-        default: None,
-        nested_type: None,
-    };
-    Block {
-        attributes: vec![
-            attr("flake", true, false),
-            attr("attr", true, false),
-            attr("special_args", false, false),
-            attr("out_path", false, true),
-            attr("drv_path", false, true),
-        ],
-        nested_blocks: Vec::new(),
-    }
+/// The `nix_build` data source: a [`NixBuildQuery`] and what it built.
+#[derive(Facet)]
+#[facet(terraform::data_source("nix_build"))]
+struct NixBuild {
+    flake: String,
+    attr: String,
+    special_args: Option<String>,
+    /// The realised output store path (`/nix/store/…`).
+    out_path: Computed<String>,
+    /// The derivation path (`/nix/store/….drv`) that produced `out_path`.
+    /// Best-effort: null if it can't be resolved.
+    drv_path: Computed<Option<String>>,
 }
 
 /// Pull a string field out of a (dynamic JSON) object value.
@@ -222,15 +192,20 @@ async fn installable_args(
 struct NixBuilder;
 
 #[async_trait]
-impl DynDataSource for NixBuilder {
-    async fn read(&self, config: Value) -> Result<Value, Diagnostics> {
-        let mut model: NixBuild = from_value(&config)
-            .map_err(|e| vec![Diag::error("decode nix_build config", e.to_string())])?;
-        let target = format!("{}#{}", model.flake, model.attr);
+impl DataSource for NixBuilder {
+    type Query = NixBuildQuery;
+    type Model = NixBuild;
 
-        let trailing = installable_args(&model.flake, &model.attr, model.special_args.as_deref())
+    async fn read(
+        &self,
+        _ctx: &mut Ctx,
+        query: NixBuildQuery,
+    ) -> Result<NixBuild, DataSourceError> {
+        let target = format!("{}#{}", query.flake, query.attr);
+
+        let trailing = installable_args(&query.flake, &query.attr, query.special_args.as_deref())
             .await
-            .map_err(|e| vec![Diag::error("nix build setup failed", e)])?;
+            .map_err(|e| DataSourceError::new("nix build setup failed").with_detail(e))?;
 
         let mut build_args = vec![
             "build".into(),
@@ -242,12 +217,10 @@ impl DynDataSource for NixBuilder {
         build_args.extend(trailing.iter().cloned());
         let stdout = run("nix", &build_args, &[])
             .await
-            .map_err(|e| vec![Diag::error("nix build failed", e)])?;
-        model.out_path = first_line(&stdout).ok_or_else(|| {
-            vec![Diag::error(
-                "nix build produced no output path",
-                format!("building `{target}` printed nothing"),
-            )]
+            .map_err(|e| DataSourceError::new("nix build failed").with_detail(e))?;
+        let out_path = first_line(&stdout).ok_or_else(|| {
+            DataSourceError::new("nix build produced no output path")
+                .with_detail(format!("building `{target}` printed nothing"))
         })?;
 
         // Derivation path is informational; never fail the read over it.
@@ -258,17 +231,18 @@ impl DynDataSource for NixBuilder {
             NIX_FEATURES.into(),
         ];
         drv_args.extend(trailing);
-        model.drv_path = run("nix", &drv_args, &[])
+        let drv_path = run("nix", &drv_args, &[])
             .await
             .ok()
-            .and_then(|s| first_line(&s))
-            .unwrap_or_default();
+            .and_then(|s| first_line(&s));
 
-        to_value(&model).map_err(|e| vec![Diag::error("encode nix_build state", e.to_string())])
-    }
-
-    async fn validate(&self, _config: Value) -> Diagnostics {
-        Vec::new()
+        Ok(NixBuild {
+            flake: query.flake,
+            attr: query.attr,
+            special_args: query.special_args,
+            out_path: out_path.into(),
+            drv_path: drv_path.into(),
+        })
     }
 }
 
@@ -304,8 +278,7 @@ struct NixDeploy {
 
     /// The store path that was activated on the host (echoes `store_path` on a
     /// successful deploy). Lets downstream config depend on the deploy completing.
-    #[facet(terraform::computed)]
-    activated_path: String,
+    activated_path: Computed<String>,
 }
 
 /// Valid `switch-to-configuration` actions.
@@ -414,7 +387,7 @@ impl NixDeployer {
         deploy(&model)
             .await
             .map_err(|e| ResourceError::new("nix deploy failed").with_detail(e))?;
-        model.activated_path = model.store_path.clone();
+        model.activated_path = model.store_path.clone().into();
         Ok(model)
     }
 }
@@ -423,9 +396,9 @@ impl NixDeployer {
 impl Resource for NixDeployer {
     type Model = NixDeploy;
 
-    async fn validate(&self, _ctx: &mut Ctx, config: NixDeploy) -> Vec<Diag> {
-        match config.action.as_deref() {
-            Some(action) if !ACTIONS.contains(&action) => vec![Diag::error(
+    async fn validate(_ctx: &mut Ctx, config: Draft<NixDeploy>) -> Vec<Diag> {
+        match config.get::<String>("action") {
+            TfValue::Known(action) if !ACTIONS.contains(&action.as_str()) => vec![Diag::error(
                 "invalid `action`",
                 format!("`{action}` is not one of {}", ACTIONS.join(", ")),
             )
@@ -434,13 +407,17 @@ impl Resource for NixDeployer {
         }
     }
 
-    async fn create(&self, _ctx: &mut Ctx, planned: NixDeploy) -> Result<NixDeploy, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<NixDeploy>,
+        planned: NixDeploy,
+    ) -> Result<NixDeploy, ResourceError> {
         self.apply(planned).await
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<NixDeploy>,
         planned: NixDeploy,
         _prior: NixDeploy,
     ) -> Result<NixDeploy, ResourceError> {
@@ -454,7 +431,7 @@ impl Resource for NixDeployer {
 #[tokio::main]
 async fn main() {
     let provider = Provider::builder()
-        .dyn_data_source("nix_build", nix_build_block(), Arc::new(NixBuilder))
+        .data_source(NixBuilder)
         .resource(NixDeployer)
         .build()
         .expect("provider definition is valid");

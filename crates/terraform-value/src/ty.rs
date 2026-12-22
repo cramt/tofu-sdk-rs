@@ -3,7 +3,7 @@ use facet_value::{VArray, VObject, Value as Json};
 /// The Terraform `cty` type system.
 ///
 /// This is the structural type language Terraform uses to describe both schema
-/// attribute types and concrete values. It is deliberately backend-agnostic: it
+/// attribute types and concrete values. It is independent of the wire format: it
 /// is the vocabulary the provider IR speaks, and the Terraform protocol layer
 /// later serializes it to the `cty` JSON encoding via [`Type::to_cty_json`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

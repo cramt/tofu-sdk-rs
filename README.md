@@ -10,21 +10,21 @@ Rust types
     ▼
 Facet reflection graph
     ▼
-Provider semantic IR        ← the stable, backend-agnostic contract
+Provider IR                 ← what the runtime plans and dispatches on
     ▼
-Terraform tfplugin6 backend ← just one emitter; TS/Ruby/WASM could be others
+Terraform tfplugin6 schema
 ```
 
-Terraform is **not** the source of truth. Your Rust types are. The Terraform
-plugin protocol is a backend the SDK emits *to*, which keeps the door open for
-other backends later and keeps the dynamic protocol details out of your code.
+Your Rust types are the source of truth. What a type says, you don't repeat: `T` is
+required, `Option<T>` is optional, `Computed<T>` is what the provider fills in, and a
+`HashSet` doesn't care about order.
 
 ## Defining a resource
 
 ```rust
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, serve, Ctx, Provider, Resource, ResourceError};
+use terraform_runtime::{async_trait, serve, Computed, Provider, Resource, ResourceCtx, ResourceError};
 
 /// The resource's schema, reflected from a plain Rust struct. The name comes
 /// from the marker; bare `#[facet(terraform::resource)]` would infer it as
@@ -32,13 +32,16 @@ use terraform_runtime::{async_trait, serve, Ctx, Provider, Resource, ResourceErr
 #[derive(Facet)]
 #[facet(terraform::resource("aws_s3_bucket"))]
 struct Bucket {
-    // non-`Option` ⇒ inferred required
     #[facet(terraform::force_new)]
     name: String,
 
-    /// Computed: derived from `name` during create.
-    #[facet(terraform::computed)]
-    arn: String,
+    /// Used whenever the config leaves it out.
+    #[facet(terraform::default("us-east-1"))]
+    region: String,
+
+    /// Produced by the provider: unknown until `create` fills it in. Forgetting to
+    /// is an error naming the attribute, not an empty string in state.
+    arn: Computed<String>,
 }
 
 struct BucketResource;
@@ -47,9 +50,16 @@ struct BucketResource;
 impl Resource for BucketResource {
     type Model = Bucket;
 
-    async fn create(&self, ctx: &mut Ctx, mut planned: Bucket) -> Result<Bucket, ResourceError> {
-        planned.arn = format!("arn:aws:s3:::{}", planned.name);
-        // `ctx` carries success-path warnings, private state, and cancellation.
+    async fn create(
+        &self,
+        ctx: &mut ResourceCtx<Bucket>,
+        mut planned: Bucket,
+    ) -> Result<Bucket, ResourceError> {
+        planned.arn = format!("arn:aws:s3:::{}", planned.name).into();
+        // The object exists from here on. If a later step fails, times out or
+        // panics, Terraform still knows about it instead of orphaning it.
+        ctx.checkpoint(&planned);
+        // `ctx` also carries success-path warnings, private state, and cancellation.
         ctx.warn("note", "this is a demo resource with no real backend");
         Ok(planned)
     }
@@ -71,25 +81,34 @@ Point OpenTofu at the built binary with a `dev_overrides` CLI config and
 the planned/prior state is decoded into `Bucket` and back automatically. No
 schema boilerplate, no stringly-typed field plumbing.
 
-## Data sources from the same model
+### Values that aren't known yet
 
-Mark a struct as **both** a resource and a data source and a lookup key turns it
-into read-only `data` sources — no second schema. An `exclusive` key (unique)
-gives a singular lookup; a `shared` key (generic) gives a plural `…s` lookup with
-a `results` list.
+A config can reference a resource that doesn't exist yet, so `validate` and
+`modify_plan` may run before every value is known. They get a `Draft<Model>`, which
+makes you say what happens then:
 
 ```rust
-use terraform_runtime::{async_trait, Ctx, DataSource, DataSourceError};
+async fn validate(_ctx: &mut Ctx, config: Draft<Bucket>) -> Vec<Diag> {
+    // `None` while something is unknown; Terraform validates again once it is.
+    let Some(bucket) = config.complete() else { return Vec::new() };
+    // …or look at one attribute: `config.get::<String>("name")` is a `TfValue`.
+    …
+}
+```
 
+`validate` has no `self`, because it runs before the provider is configured (that is
+all `tofu validate` does). Everywhere else a plain field is always known: decoding an
+unknown, a null, or an integer that doesn't fit is an error at that attribute, never a
+zero value.
+
+## Data sources from the same model
+
+A data source has a `Query` (its inputs) and a `Model` (what comes back, which can be
+the resource's). Every model field that isn't in the query is a computed output.
+
+```rust
 #[derive(Facet)]
-#[facet(terraform::resource("aws_s3_bucket"))]
-#[facet(terraform::data_source("aws_s3_bucket"))] // also a data source
-struct Bucket {
-    #[facet(terraform::force_new)]
-    #[facet(terraform::search_key(shared))]      // generic key → plural `aws_s3_buckets`
-    name: String,
-    #[facet(terraform::computed)]
-    #[facet(terraform::search_key(exclusive))]   // unique key → singular `aws_s3_bucket`
+struct BucketArn {
     arn: String,
 }
 
@@ -97,15 +116,15 @@ struct BucketByArn;
 
 #[async_trait]
 impl DataSource for BucketByArn {
-    type Model = Bucket;
-    async fn read(&self, _ctx: &mut Ctx, mut query: Bucket) -> Result<Bucket, DataSourceError> {
-        // `arn` (the exclusive key) arrives set; fill the rest.
-        query.name = query.arn.strip_prefix("arn:aws:s3:::").unwrap_or_default().into();
-        Ok(query)
+    type Query = BucketArn;
+    type Model = Bucket; // carries `#[facet(terraform::data_source("aws_s3_bucket"))]`
+
+    async fn read(&self, _ctx: &mut Ctx, query: BucketArn) -> Result<Bucket, DataSourceError> {
+        // … return the whole `Bucket`; the compiler checks nothing is missing.
     }
 }
-// builder: .data_source(BucketByArn)              // data "aws_s3_bucket", keyed by arn
-//          .data_source_list(BucketsByName)       // data "aws_s3_buckets", keyed by name
+// builder: .data_source(BucketByArn)          // data "aws_s3_bucket": one object
+//          .data_source_list(BucketsByName)   // data "aws_s3_buckets": a `results` list
 ```
 
 ## Provider-defined functions
@@ -170,9 +189,10 @@ in **TypeScript** at full parity. It is not yet battle-tested in production.
   lifecycle (`ConfigureProvider`, validation, `UpgradeResourceState`,
   `PlanResourceChange`, `ReadResource`, `ApplyResourceChange`) — verified by a
   real `tofu apply`/`destroy` test
-- **Phase 5 ✅** — planning engine: changing a `force_new` attribute emits
-  `requires_replace` (destroy + create), computed attributes go unknown on
-  replacement — verified by a real `tofu` replacement test
+- **Phase 5 ✅** — planning engine: a changed `force_new` attribute, at any depth,
+  forces replacement; defaults apply whenever config leaves an attribute unset;
+  computed attributes go unknown only when the resource is actually changing —
+  each checked against a real engine by `contract-provider`
 - **Provider configuration ✅** — `ConfigureProvider` decodes the provider
   config block and a `configure` closure turns it into shared state (an
   `Arc<Meta>`, e.g. an API client) handed to every resource handler — verified
@@ -180,22 +200,19 @@ in **TypeScript** at full parity. It is not yet battle-tested in production.
   `configure` may be fallible (`Result<Arc<Meta>, ConfigureError>`), and a
   provider-level `validate_config` hook rejects a bad provider block on
   `ValidateProviderConfig`
-- **Data sources ✅** — read-only lookups dispatched on `ReadDataSource`,
-  projectable from the *same* `Model` as the resource via
-  `#[facet(terraform::search_key(exclusive|shared))]`: an `exclusive` key gives a
-  singular `DataSource` (`read -> Model`, one object), a `shared` key gives a
-  plural `DataSourceList` (`list -> Vec<Model>`, a `results` list) — both
-  verified by real `tofu test` `data` reads
+- **Data sources ✅** — read-only lookups dispatched on `ReadDataSource`, each with a
+  typed `Query` for its inputs: a singular `DataSource` (`read -> Model`) and a
+  plural `DataSourceList` (`list -> Vec<Model>`, a `results` list), both able to
+  share the resource's `Model` — verified by real `tofu test` `data` reads
 - **Import ✅** — `Resource::import(id)` dispatched on `ImportResourceState`
   (then refreshed via `read`) — verified by a real `tofu import`
 - **State upgrades ✅** — a resource declares `SCHEMA_VERSION` and an
   `upgrade(from_version, prior)` migration; `UpgradeResourceState` runs it when
   stored state predates the current schema — verified by a real `tofu` refresh
   over pre-seeded v0 state
-- **Config validation ✅** — `Resource`/`DataSource` `validate(config)` hooks
-  return diagnostics (errors/warnings, optionally pointed at an attribute path)
-  on `Validate{Resource,DataResource}Config` — verified by a real `tofu plan`
-  that a `validate` hook rejects
+- **Config validation ✅** — `validate(config: Draft<_>)` hooks return diagnostics
+  (errors/warnings, optionally pointed at an attribute path). They need no
+  configured provider, so they run under `tofu validate` too
 - **Nested blocks ✅** — `#[facet(terraform::block)]` renders a field as an HCL
   nested block (`name { … }`); the Rust type fixes the nesting mode (struct /
   `Option<struct>` → single, `Vec` → list, set → set, `HashMap<String, _>` →
@@ -209,10 +226,11 @@ in **TypeScript** at full parity. It is not yet battle-tested in production.
   implement `Function` (a `Params` struct → positional params, `Output` → return)
   or `VariadicFunction` (leading params + a `VarArg` element type) — both verified
   by a real `tofu` calling them over the plugin protocol
-- **Handler context ✅** — every resource/data-source handler takes `&mut Ctx`:
+- **Handler context ✅** — every resource/data-source handler takes a `Ctx`:
   success-path warnings (`ctx.warn`, surfaced on a *successful* apply/read),
   per-resource private state (`ctx.private`/`ctx.set_private`), and cancellation
-  (`ctx.is_cancelled`/`ctx.cancelled`) — verified by direct service tests
+  (`ctx.is_cancelled`/`ctx.cancelled`). `create`/`update` can also
+  `ctx.checkpoint(&state)`, which is what lands in state if they then fail
 - **Lossless 64-bit numbers ✅** — `Value::Number` is `I64 | U64 | F64`, so the
   full signed+unsigned 64-bit range (64-bit IDs, large byte counts) round-trips
   through msgpack and cty JSON without the silent `f64` truncation above 2^53
@@ -223,12 +241,10 @@ in **TypeScript** at full parity. It is not yet battle-tested in production.
   and `StopProvider` trips a `CancellationToken` that in-flight handlers can
   observe via `current_cancellation()`
 
-- **Plan modification, defaults & `TfValue<T>` ✅** — an optional attribute can
-  carry a `#[facet(terraform::default("…"))]`; `Resource::modify_plan` adjusts the
-  plan (force-replace by rule, mark computed-by-rule unknown); a `TfValue<T>`
-  field preserves Terraform's known/unknown/null through decode (a plain `T` still
-  zero-value-decodes); and computed attributes *inside nested blocks* are now
-  planned unknown correctly
+- **Plan modification, defaults & unknowns ✅** — `#[facet(terraform::default("…"))]`
+  fills an attribute the config leaves unset; `Resource::modify_plan` adjusts the plan
+  (force-replace by rule, mark unknown, keep the prior value); `Computed<T>` and
+  `TfValue<T>` are the only types an unknown decodes into
 
 - **Ephemeral resources ✅** — values produced for the duration of a single
   operation and never written to state. Implement the `Ephemeral` trait
@@ -302,8 +318,8 @@ list above is complete through Actions, the last protocol primitive.
 
 | Crate | Role |
 |-------|------|
-| `terraform-value` | The `cty` type system, the dynamic `Value` tree, and `TfValue` (known/unknown/null) |
-| `terraform-ir` | Backend-agnostic provider IR (the stable internal contract) |
+| `terraform-value` | The `cty` type system, the dynamic `Value` tree, `Computed` and `TfValue` |
+| `terraform-ir` | The provider IR: Terraform's concepts without the wire format |
 | `terraform-attrs` | The `#[facet(terraform::…)]` attribute namespace |
 | `terraform-reflect` | `facet::Shape` → IR |
 | `terraform-tfplugin6` | Vendored protocol + IR → Terraform schema emitter + gRPC service |
@@ -311,6 +327,7 @@ list above is complete through Actions, the last protocol primitive.
 | `terraform-provider` | The public, author-facing facade |
 | `terraform-codec` | `DynamicValue` codec (cty msgpack/JSON) + typed encode/decode |
 | `terraform-macros` | Reserved for convenience derives |
+| `contract-provider` | Test fixture: one resource per runtime ↔ Terraform core contract, driven by a real engine |
 | `example-aws` | The reference provider — every primitive — plus the OpenTofu `tofu test` and Terraform 1.15 e2e suites |
 | `example-fs` | A side-effecting provider (writes resource JSON files); subject of the TS iteration-sequence harness |
 | `example-postgres` | A production-shaped template over a real PostgreSQL pool (roles/databases/schemas/tables + data sources); contract suite drives `tofu test` against Dockerized Postgres |
@@ -360,7 +377,7 @@ defined function, and a data source.
 
 ```ts
 import { z } from "zod";
-import { Provider, type Diagnostic } from "@tofu-sdk/core";
+import { isKnown, Provider, type Diagnostic } from "@tofu-sdk/core";
 
 const Policy = z.object({
   effect: z.string(),
@@ -392,11 +409,14 @@ await new Provider()
     schema: ApiToken,
     async create(planned, ctx) {            // ctx: warnings / private state / cancel
       const created = await client.tokens.create(planned);
+      // From here on a throw no longer orphans the token.
+      ctx.checkpoint({ ...planned, id: created.id });
       ctx.warn("token minted", `id ${created.id}`);
       return { ...planned, id: created.id, value: created.secret };
     },
     validate(config): Diagnostic[] {
-      return config.name.length === 0
+      // Values can still be unset or unknown here; `isKnown` narrows them.
+      return isKnown(config.name) && config.name.length === 0
         ? [{ severity: "error", summary: "name must not be empty", attribute: ["name"] }]
         : [];
     },
@@ -447,6 +467,8 @@ cd packages/tofu-sdk && pnpm test          # the @tofu-sdk/core binding
 The e2e suites drive a **real engine** over the plugin protocol, so one must be on
 `PATH` (the dev shell provides both):
 
+- `contract-provider/tests/engine.rs` pins what core and the runtime expect of each
+  other (convergence, defaults, replacement, failure states).
 - `example-aws/tests/tofu/*.tftest.hcl` + the schema contract test run against
   **OpenTofu** (`tofu test`).
 - `example-aws/tests/terraform_engine.rs` runs the newer surfaces — list resources

@@ -3,8 +3,8 @@
 //! Demonstrates an **optional** attribute that is deliberately not drift-refreshed
 //! (`owner`): set it to assign ownership, or omit it and let the server choose —
 //! an omitted value stays null rather than drifting every plan. The same
-//! `DatabaseModel` also backs a **singular `pg_database` data source** (projected
-//! via the `exclusive` search key on `name`), exactly like `example-aws`'s
+//! `DatabaseModel` also backs a **singular `pg_database` data source** (
+//! looked up by [`DatabaseQuery`]), exactly like `example-aws`'s
 //! bucket; in that projection `owner` is read back as a computed value.
 
 use std::sync::Arc;
@@ -12,13 +12,14 @@ use std::sync::Arc;
 use deadpool_postgres::Object;
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, Ctx, DataSource, DataSourceError, Resource, ResourceError};
+use terraform_runtime::{
+    async_trait, Computed, Ctx, DataSource, DataSourceError, Resource, ResourceCtx, ResourceError,
+};
 
 use crate::config::Pg;
 use crate::sql::{ds_err, quote_ident, res_err};
 
-/// A database. `name` forces replacement on rename and is the unique key for the
-/// data source lookup. `owner` is optional: provide it to set the owner, or omit
+/// A database. `name` forces replacement on rename. `owner` is optional: provide it to set the owner, or omit
 /// it to accept the server's default (see the field doc for why it is not
 /// drift-refreshed).
 #[derive(Facet)]
@@ -27,7 +28,6 @@ use crate::sql::{ds_err, quote_ident, res_err};
 pub struct DatabaseModel {
     /// Database name. Renaming replaces the database.
     #[facet(terraform::force_new)]
-    #[facet(terraform::search_key(exclusive))]
     pub name: String,
 
     /// Owning role. Optional: set it to assign ownership, or omit it to accept
@@ -38,8 +38,7 @@ pub struct DatabaseModel {
     pub owner: Option<String>,
 
     /// The database's catalog OID. Computed.
-    #[facet(terraform::computed)]
-    pub oid: i64,
+    pub oid: Computed<i64>,
 }
 
 /// Read `(oid, owner)` for a database by name. `None` if it does not exist.
@@ -71,7 +70,7 @@ impl DatabaseResource {
                     format!("{:?} not found after write", model.name),
                 )
             })?;
-        model.oid = oid;
+        model.oid = oid.into();
         Ok(())
     }
 }
@@ -82,7 +81,7 @@ impl Resource for DatabaseResource {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<DatabaseModel>,
         mut planned: DatabaseModel,
     ) -> Result<DatabaseModel, ResourceError> {
         let db = self.pg.get().await.map_err(|e| res_err("connect", e))?;
@@ -95,13 +94,15 @@ impl Resource for DatabaseResource {
         db.batch_execute(&sql)
             .await
             .map_err(|e| res_err("failed to create database", e))?;
+        // It exists now, even if reading it back fails.
+        ctx.checkpoint(&planned);
         self.refresh(&db, &mut planned).await?;
         Ok(planned)
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<DatabaseModel>,
         mut planned: DatabaseModel,
         prior: DatabaseModel,
     ) -> Result<DatabaseModel, ResourceError> {
@@ -133,7 +134,7 @@ impl Resource for DatabaseResource {
         {
             // Preserve the configured `owner`; only the computed `oid` refreshes.
             Some((oid, _owner)) => {
-                current.oid = oid;
+                current.oid = oid.into();
                 Ok(Some(current))
             }
             None => Ok(None),
@@ -161,9 +162,16 @@ impl Resource for DatabaseResource {
         Ok(DatabaseModel {
             name: id,
             owner: Some(owner),
-            oid,
+            oid: oid.into(),
         })
     }
+}
+
+/// The `pg_database` data source input.
+#[derive(Facet)]
+pub struct DatabaseQuery {
+    /// Name of the database to look up.
+    pub name: String,
 }
 
 /// The singular `pg_database` data source handler (shares `DatabaseModel`).
@@ -173,12 +181,13 @@ pub struct DatabaseDataSource {
 
 #[async_trait]
 impl DataSource for DatabaseDataSource {
+    type Query = DatabaseQuery;
     type Model = DatabaseModel;
 
     async fn read(
         &self,
         _ctx: &mut Ctx,
-        mut query: DatabaseModel,
+        query: DatabaseQuery,
     ) -> Result<DatabaseModel, DataSourceError> {
         let db = self.pg.get().await.map_err(|e| ds_err("connect", e))?;
         let (oid, owner) = fetch(&db, &query.name)
@@ -190,8 +199,10 @@ impl DataSource for DatabaseDataSource {
                     format!("no database named {:?}", query.name),
                 )
             })?;
-        query.oid = oid;
-        query.owner = Some(owner);
-        Ok(query)
+        Ok(DatabaseModel {
+            name: query.name,
+            owner: Some(owner),
+            oid: oid.into(),
+        })
     }
 }

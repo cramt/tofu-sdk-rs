@@ -1,9 +1,8 @@
 //! Terraform plugin protocol v6 (`tfplugin6`) backend.
 //!
 //! This is the Terraform-specific backend: it owns the generated protocol types
-//! ([`tfplugin6`]) and the [`emit`]ter that lowers the backend-agnostic
-//! [`terraform_ir`] into a Terraform [`tfplugin6::Schema`]. Keeping all
-//! Terraform protocol concerns here is what lets the IR stay backend-neutral.
+//! ([`tfplugin6`]) and the [`emit`]ter that lowers [`terraform_ir`] into a
+//! [`tfplugin6::Schema`]. The wire format stays in here, out of the IR.
 
 /// Generated Terraform plugin protocol v6 message types.
 ///
@@ -18,5 +17,5 @@ mod emit;
 
 pub use emit::{
     emit_block, emit_functions, emit_identity_schemas, emit_metadata, emit_provider_schema,
-    emit_schema, server_capabilities,
+    emit_schema, server_capabilities, SchemaRole,
 };

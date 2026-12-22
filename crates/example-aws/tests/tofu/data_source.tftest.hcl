@@ -1,10 +1,10 @@
 # Data source reads, both cardinalities, via the ReadDataSource RPC.
 #
-# - `data "aws_s3_bucket"` is singular: looked up by the unique `arn`
-#   (search_key exclusive), it resolves to one object whose other attributes are
+# - `data "aws_s3_bucket"` is singular: looked up by the unique `arn`,
+#   it resolves to one object whose other attributes are
 #   computed (name recovered from the arn, region from the provider client).
-# - `data "aws_s3_buckets"` is plural: looked up by the generic `name`
-#   (search_key shared), it resolves to a `results` list of matching objects.
+# - `data "aws_s3_buckets"` is plural: filtered by `name`,
+#   it resolves to a `results` list of matching objects.
 
 run "singular_lookup_by_arn" {
   command = apply

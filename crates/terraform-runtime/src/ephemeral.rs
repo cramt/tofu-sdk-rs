@@ -30,8 +30,10 @@ use facet::Facet;
 use terraform_codec::{from_value, to_value};
 use terraform_value::Value;
 
-use crate::ctx::{current_ctx, Ctx};
-use crate::resource::{codec_diag, Diag, Diagnostics, Resource, ResourceError, Severity};
+use crate::builder::BoxFuture;
+use crate::ctx::{current_ctx, Ctx, ResourceCtx};
+use crate::draft::Draft;
+use crate::resource::{codec_diag, decode, Diag, Diagnostics, Resource, ResourceError, Severity};
 
 /// An error returned by an ephemeral resource operation, surfaced to Terraform
 /// as an error diagnostic.
@@ -97,8 +99,8 @@ impl From<EphemeralError> for Diag {
 /// An ephemeral resource type.
 ///
 /// Implement this over a `Model` struct that reflects (via `#[derive(Facet)]`)
-/// the resource's schema: plain fields are config inputs, `#[facet(terraform::
-/// computed)]` fields are the result `open` fills. Only `open` is required.
+/// the resource's schema: plain fields are config inputs, `Computed<_>`
+/// fields are the result `open` fills. Only `open` is required.
 #[async_trait]
 pub trait Ephemeral: Send + Sync + 'static {
     /// The Rust type modeling this ephemeral resource's schema (config inputs +
@@ -128,9 +130,11 @@ pub trait Ephemeral: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Validate the configuration, returning any diagnostics. Runs before `open`;
-    /// unset/unknown attributes arrive as their zero value. Defaults to none.
-    async fn validate(&self, _ctx: &mut Ctx, _config: Self::Model) -> Vec<Diag> {
+    /// Validate the configuration, returning any diagnostics.
+    ///
+    /// Runs before the provider is configured, so there is no `self`, and values may
+    /// still be unknown (see [`Draft`]). Defaults to no diagnostics.
+    async fn validate(_ctx: &mut Ctx, _config: Draft<Self::Model>) -> Vec<Diag> {
         Vec::new()
     }
 }
@@ -159,12 +163,21 @@ impl<E: Ephemeral> EphemeralAdapter<E> {
     }
 }
 
+/// `E`'s validation, callable before any `E` exists.
+pub(crate) fn validate_ephemeral<E: Ephemeral>(config: Value) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => E::validate(&mut current_ctx(), draft).await,
+            Err(diags) => diags,
+        }
+    })
+}
+
 #[async_trait]
 impl<E: Ephemeral> DynEphemeral for EphemeralAdapter<E> {
     async fn open(&self, config: Value) -> Result<Value, Diagnostics> {
         let mut ctx = current_ctx();
-        let model: E::Model =
-            from_value(&config).map_err(|e| codec_diag("decode ephemeral config", e))?;
+        let model: E::Model = decode("decode ephemeral config", &config)?;
         let result = self
             .inner
             .open(&mut ctx, model)
@@ -193,11 +206,7 @@ impl<E: Ephemeral> DynEphemeral for EphemeralAdapter<E> {
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        let mut ctx = current_ctx();
-        match from_value::<E::Model>(&config) {
-            Ok(model) => self.inner.validate(&mut ctx, model).await,
-            Err(e) => codec_diag("decode ephemeral config for validation", e),
-        }
+        validate_ephemeral::<E>(config).await
     }
 }
 
@@ -235,7 +244,29 @@ impl<R: Resource> Ephemeral for EphemeralFromResource<R> {
         ctx: &mut Ctx,
         config: Self::Model,
     ) -> Result<Self::Model, EphemeralError> {
-        let created = self.0.create(ctx, config).await?;
+        let created = match self
+            .0
+            .create(&mut ResourceCtx::new(ctx.clone()), config)
+            .await
+        {
+            Ok(created) => created,
+            Err(e) => {
+                // No state will remember a half-created object, so clean it up now.
+                if let Some(partial) = ctx.take_checkpoint() {
+                    match from_value(&partial) {
+                        Ok(partial) => {
+                            if let Err(e) = self.0.delete(ctx, partial).await {
+                                ctx.warn("could not clean up a half-created object", e.summary);
+                            }
+                        }
+                        Err(e) => {
+                            ctx.warn("could not clean up a half-created object", e.to_string())
+                        }
+                    }
+                }
+                return Err(e.into());
+            }
+        };
         let json = facet_json::to_string(&created).map_err(|e| {
             EphemeralError::new("failed to record ephemeral handle").with_detail(e.to_string())
         })?;
@@ -257,8 +288,8 @@ impl<R: Resource> Ephemeral for EphemeralFromResource<R> {
         Ok(())
     }
 
-    async fn validate(&self, ctx: &mut Ctx, config: Self::Model) -> Vec<Diag> {
+    async fn validate(ctx: &mut Ctx, config: Draft<Self::Model>) -> Vec<Diag> {
         // Reuse the wrapped resource's validation.
-        self.0.validate(ctx, config).await
+        R::validate(ctx, config).await
     }
 }

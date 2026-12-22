@@ -21,11 +21,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use facet::Facet;
-use terraform_codec::{from_value, to_value};
+use terraform_codec::to_value;
 use terraform_value::Value;
 
+use crate::builder::BoxFuture;
 use crate::ctx::{current_ctx, Ctx};
-use crate::resource::{codec_diag, Diag, Diagnostics, Severity};
+use crate::draft::Draft;
+use crate::resource::{codec_diag, decode, Diag, Diagnostics, Severity};
 
 /// An error returned by a list operation, surfaced to Terraform as an error
 /// diagnostic on the result stream.
@@ -122,10 +124,11 @@ pub trait ListResource: Send + Sync + 'static {
         config: Self::Config,
     ) -> Result<Vec<ListItem<Self::Model>>, ListError>;
 
-    /// Validate the list configuration, returning any diagnostics. Runs before
-    /// `list`; unset/unknown attributes arrive as their zero value. Defaults to
-    /// none.
-    async fn validate(&self, _ctx: &mut Ctx, _config: Self::Config) -> Vec<Diag> {
+    /// Validate the query config, returning any diagnostics.
+    ///
+    /// Runs before the provider is configured, so there is no `self`, and values may
+    /// still be unknown (see [`Draft`]). Defaults to no diagnostics.
+    async fn validate(_ctx: &mut Ctx, _config: Draft<Self::Config>) -> Vec<Diag> {
         Vec::new()
     }
 }
@@ -161,12 +164,21 @@ impl<L: ListResource> ListResourceAdapter<L> {
     }
 }
 
+/// `L`'s validation, callable before any `L` exists.
+pub(crate) fn validate_list_resource<L: ListResource>(config: Value) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => L::validate(&mut current_ctx(), draft).await,
+            Err(diags) => diags,
+        }
+    })
+}
+
 #[async_trait]
 impl<L: ListResource> DynListResource for ListResourceAdapter<L> {
     async fn list(&self, config: Value) -> Result<Vec<DynListItem>, Diagnostics> {
         let mut ctx = current_ctx();
-        let cfg: L::Config =
-            from_value(&config).map_err(|e| codec_diag("decode list config", e))?;
+        let cfg: L::Config = decode("decode list config", &config)?;
         let items = self
             .inner
             .list(&mut ctx, cfg)
@@ -187,10 +199,6 @@ impl<L: ListResource> DynListResource for ListResourceAdapter<L> {
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        let mut ctx = current_ctx();
-        match from_value::<L::Config>(&config) {
-            Ok(cfg) => self.inner.validate(&mut ctx, cfg).await,
-            Err(e) => codec_diag("decode list config for validation", e),
-        }
+        validate_list_resource::<L>(config).await
     }
 }

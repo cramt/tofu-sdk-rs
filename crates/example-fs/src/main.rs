@@ -26,7 +26,9 @@ use std::sync::Arc;
 
 use facet::Facet;
 use terraform_provider::terraform;
-use terraform_runtime::{async_trait, serve, Ctx, Provider, Resource, ResourceError};
+use terraform_runtime::{
+    async_trait, serve, Computed, Ctx, Provider, Resource, ResourceCtx, ResourceError,
+};
 
 /// Provider-level configuration: where resource JSON files are written.
 #[derive(Facet)]
@@ -57,8 +59,7 @@ struct FileModel {
     content: Option<HashMap<String, String>>,
 
     /// A stable computed id derived from `name` (`file:<name>`).
-    #[facet(terraform::computed)]
-    id: String,
+    id: Computed<String>,
 }
 
 /// The on-disk record written for a resource. Not part of the schema — it is the
@@ -86,11 +87,11 @@ impl FileHandler {
     /// Compute the model's derived attributes and write its record to disk under
     /// `action`, returning the completed model.
     fn persist(&self, mut model: FileModel, action: &str) -> Result<FileModel, ResourceError> {
-        model.id = format!("file:{}", model.name);
+        model.id = format!("file:{}", model.name).into();
 
         let record = FileRecord {
             name: model.name.clone(),
-            id: model.id.clone(),
+            id: model.id.get()?.clone(),
             action: action.to_string(),
             content: model.content.clone().unwrap_or_default(),
         };
@@ -113,13 +114,17 @@ impl FileHandler {
 impl Resource for FileHandler {
     type Model = FileModel;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: FileModel) -> Result<FileModel, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<FileModel>,
+        planned: FileModel,
+    ) -> Result<FileModel, ResourceError> {
         self.persist(planned, "created")
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<FileModel>,
         planned: FileModel,
         _prior: FileModel,
     ) -> Result<FileModel, ResourceError> {
@@ -181,8 +186,7 @@ struct DocumentModel {
     section: Vec<Section>,
 
     /// A stable computed id derived from `name` (`doc:<name>`).
-    #[facet(terraform::computed)]
-    id: String,
+    id: Computed<String>,
 }
 
 /// The on-disk record for a document — the observable side effect.
@@ -211,11 +215,11 @@ impl DocumentHandler {
         mut model: DocumentModel,
         action: &str,
     ) -> Result<DocumentModel, ResourceError> {
-        model.id = format!("doc:{}", model.name);
+        model.id = format!("doc:{}", model.name).into();
 
         let record = DocumentRecord {
             name: model.name.clone(),
-            id: model.id.clone(),
+            id: model.id.get()?.clone(),
             action: action.to_string(),
             meta: model.meta.clone(),
             sections: model.section.clone(),
@@ -241,7 +245,7 @@ impl Resource for DocumentHandler {
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<DocumentModel>,
         planned: DocumentModel,
     ) -> Result<DocumentModel, ResourceError> {
         self.persist(planned, "created")
@@ -249,7 +253,7 @@ impl Resource for DocumentHandler {
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<DocumentModel>,
         planned: DocumentModel,
         _prior: DocumentModel,
     ) -> Result<DocumentModel, ResourceError> {

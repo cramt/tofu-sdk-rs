@@ -14,15 +14,13 @@
 //!     // non-`Option` ⇒ inferred required
 //!     #[facet(terraform::force_new)]
 //!     name: String,
-//!     #[facet(terraform::computed)]
-//!     arn: String,
+//!     // provider-produced ⇒ the type says so
+//!     arn: Computed<String>,
 //! }
 //! ```
 //!
-//! Unit flags are read back at runtime by `terraform-reflect` via
-//! `field.has_attr(Some("terraform"), "<key>")`; the structured [`SearchKey`]
-//! payload is decoded with
-//! `field.get_attr(Some("terraform"), "search_key").get_as::<Attr>()`.
+//! Flags are read back at runtime by `terraform-reflect` via
+//! `field.has_attr(Some("terraform"), "<key>")`.
 
 // The grammar's struct-payload codegen refers to this crate by its own path
 // (`crate_path` below), so the crate must be able to name itself.
@@ -37,14 +35,10 @@ facet::define_attr_grammar! {
     /// Variant names map to snake_case attribute keys: `ForceNew` becomes
     /// `#[facet(terraform::force_new)]`.
     pub enum Attr {
-        /// The caller may set this attribute. There is deliberately no `Required`
-        /// marker: required is *inferred* for any field that is neither optional
-        /// nor computed nor a nullable wrapper (`Option<T>`/`TfValue<T>`). This
-        /// marker only exists for the unusual case of a non-`Option` field that
-        /// should nonetheless be optional. See `terraform-reflect`.
+        /// On a `Computed<_>` field: the caller may also set it (optional +
+        /// computed). Required and plain optional need no marker, they are the
+        /// types `T` and `Option<T>`.
         Optional,
-        /// The provider computes this attribute; it may be unknown at plan time.
-        Computed,
         /// Changing this attribute forces resource replacement.
         ForceNew,
         /// The value is sensitive and should be redacted.
@@ -52,7 +46,8 @@ facet::define_attr_grammar! {
         /// A write-only input: supplied at apply time but never persisted to
         /// state (e.g. a secret/password). The runtime nulls it out of every
         /// returned state, so a handler reads the real value only from the
-        /// apply-time config. Cannot be combined with `computed`.
+        /// apply-time config. The field must be an `Option<_>`, since prior state
+        /// always holds null for it.
         WriteOnly,
         /// Marks the attribute as deprecated. The optional payload is the message
         /// shown to users: `#[facet(terraform::deprecated("use `foo` instead"))]`,
@@ -62,10 +57,10 @@ facet::define_attr_grammar! {
         /// key (e.g. an ARN or ID) that identifies the resource independent of
         /// its config. The field keeps its normal disposition; it is additionally
         /// projected into the identity schema and the identity data the runtime
-        /// returns. Typically placed on a `computed` key.
+        /// returns. Typically placed on a `Computed<_>` key.
         Identity,
-        /// A default applied during planning when the caller leaves this optional
-        /// attribute unset. The payload is the default written as a string literal
+        /// The value used whenever the caller leaves this attribute unset, so the
+        /// field can be a plain `T`. The payload is written as a string literal
         /// (`#[facet(terraform::default("us-east-1")]`); `terraform-reflect` parses
         /// it against the attribute's `cty` type — a number literal for a number
         /// attribute, `true`/`false` for a bool, otherwise the string verbatim.
@@ -92,23 +87,5 @@ facet::define_attr_grammar! {
         /// `#[facet(terraform::ephemeral("aws_session_token"))]`, or bare
         /// `#[facet(terraform::ephemeral)]` to infer `snake_case(Ident)`.
         Ephemeral(Option<&'static str>),
-        /// Marks a field as a data source lookup key. The [`SearchKey`] payload
-        /// records the cardinality of a match:
-        ///
-        /// - `#[facet(terraform::search_key(exclusive))]` — the key is unique, so
-        ///   a lookup yields at most one object (a singular data source).
-        /// - `#[facet(terraform::search_key(shared))]` — the key is generic, so a
-        ///   lookup may yield any number of objects (a plural data source whose
-        ///   result is a list).
-        SearchKey(SearchKey),
-    }
-
-    /// Cardinality payload for [`Attr::SearchKey`]. Exactly one of `exclusive`
-    /// or `shared` is expected; `terraform-reflect` rejects neither/both.
-    pub struct SearchKey {
-        /// A unique key — a lookup returns at most one object.
-        pub exclusive: bool,
-        /// A generic key — a lookup may return many objects.
-        pub shared: bool,
     }
 }

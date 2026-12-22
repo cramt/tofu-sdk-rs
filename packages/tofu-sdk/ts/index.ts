@@ -37,12 +37,15 @@ import {
   type CtyType,
   ctyFromZod,
   type Dispositions,
+  type Draft,
   fieldCty,
   type FieldName,
   functionSignatureJson,
   paramNames,
+  parseDraft,
   type Path,
   type PlanModificationResult,
+  reviveDraft,
   reviveSets,
   schemaJson,
   searchKeysOf,
@@ -52,7 +55,18 @@ import {
   transformFields,
 } from "./schema";
 
-export type { CtyType, Dispositions, FieldName, Path, PlanModificationResult, TfMeta } from "./schema";
+export { isKnown, UNKNOWN } from "./schema";
+export type {
+  CtyType,
+  Dispositions,
+  Draft,
+  DraftValue,
+  FieldName,
+  Path,
+  PlanModificationResult,
+  TfMeta,
+  Unknown,
+} from "./schema";
 
 // The native addon's generated loader, loaded at runtime and hand-typed (its
 // auto-generated `.d.ts` is intentionally not imported).
@@ -171,13 +185,30 @@ export interface HandlerCtx {
   readonly signal: AbortSignal;
 }
 
+/** The context of a resource's `create`/`update`, which can record progress. */
+export interface ResourceCtx<M> extends HandlerCtx {
+  /**
+   * Record the resource's real state so far. If the handler then throws, this is
+   * what Terraform remembers, instead of forgetting an object that exists:
+   *
+   * ```ts
+   * const { id } = await api.create(planned);
+   * ctx.checkpoint({ ...planned, id });
+   * await api.tag(id); // may throw without orphaning the object
+   * ```
+   *
+   * Not recorded if the operation is cancelled or times out: the addon stops
+   * waiting for the handler at that point.
+   */
+  checkpoint(state: Partial<M>): void;
+}
+
 /**
  * A `validate` hook: inspect a config and return diagnostics (or nothing).
- * Runs before planning. Attributes the user did not set — or whose values are
- * not yet known (references to other resources) — arrive as `null`/`undefined`,
- * so guard before validating them.
+ * Runs before planning, when a value can still be unset (`null`) or `UNKNOWN` (a
+ * reference to a resource that is not applied yet); see `isKnown`.
  */
-type Validate<C> = (config: C) => Diagnostic[] | void | Promise<Diagnostic[] | void>;
+type Validate<C> = (config: Draft<C>) => Diagnostic[] | void | Promise<Diagnostic[] | void>;
 
 /** Validate a handler's return value against its schema, surfacing failures. */
 function validateOut<S extends z.ZodType>(schema: S, value: unknown, ctx: string): z.infer<S> {
@@ -199,11 +230,15 @@ export interface Resource<S extends z.ZodObject<z.ZodRawShape>> extends Disposit
    */
   version?: number;
   /** Create the resource and return its new state (computed fields filled). */
-  create(planned: z.infer<S>, ctx: HandlerCtx): Promise<z.infer<S>>;
+  create(planned: z.infer<S>, ctx: ResourceCtx<z.infer<S>>): Promise<z.infer<S>>;
   /** Refresh state; return `null` if the resource no longer exists. */
   read?(current: z.infer<S>, ctx: HandlerCtx): Promise<z.infer<S> | null>;
   /** Update in place and return the new state. */
-  update?(planned: z.infer<S>, prior: z.infer<S>, ctx: HandlerCtx): Promise<z.infer<S>>;
+  update?(
+    planned: z.infer<S>,
+    prior: z.infer<S>,
+    ctx: ResourceCtx<z.infer<S>>,
+  ): Promise<z.infer<S>>;
   /** Delete the resource. */
   delete?(prior: z.infer<S>, ctx: HandlerCtx): Promise<void>;
   /** Import an existing resource by ID, returning its state (then refreshed via `read`). */
@@ -221,11 +256,12 @@ export interface Resource<S extends z.ZodObject<z.ZodRawShape>> extends Disposit
    * suppression). The Rust analog of `Resource::modify_plan`. Beyond whatever this
    * returns, **quotient fields auto-suppress**: a field modeled as a `z.transform`
    * (parse-don't-validate) keeps its prior value when the new value canonicalizes
-   * equal — no code needed. `prior` is `null` on create.
+   * equal — no code needed. `prior` is `null` on create; `proposed` can hold `UNKNOWN`s.
+   * Not called when destroying.
    */
   modifyPlan?(
     prior: z.infer<S> | null,
-    proposed: z.infer<S>,
+    proposed: Draft<z.infer<S>>,
   ): Promise<PlanModificationResult | void>;
   /**
    * Migrate state from a *different* resource type into this one — the provider
@@ -388,7 +424,7 @@ export interface Action<S extends z.ZodObject<z.ZodRawShape>> {
   /** Validate the config, returning diagnostics (or nothing). */
   validate?: Validate<z.infer<S>>;
   /** A dry run during planning — throw to fail the plan. Defaults to a no-op. */
-  plan?(config: z.infer<S>): Promise<void>;
+  plan?(config: Draft<z.infer<S>>): Promise<void>;
   /** Perform the side effect. Stream progress with `ctx.progress(...)`. */
   invoke(config: z.infer<S>, ctx: HandlerCtx): Promise<void>;
 }
@@ -466,8 +502,13 @@ interface CtxIn {
 }
 
 /** A live [`HandlerCtx`] plus a private accessor to drain its side effects. */
-interface DrainableCtx extends HandlerCtx {
-  drain(): { private?: string; warnings: Diagnostic[]; progress: string[] };
+interface DrainableCtx extends ResourceCtx<unknown> {
+  drain(): {
+    private?: string;
+    warnings: Diagnostic[];
+    progress: string[];
+    state?: unknown;
+  };
 }
 
 /** Build a [`HandlerCtx`] from the addon's incoming ctx data, collecting the
@@ -476,6 +517,7 @@ function makeCtx(input?: CtxIn): DrainableCtx {
   const warnings: Diagnostic[] = [];
   const progress: string[] = [];
   let outPrivate: string | undefined;
+  let state: unknown;
   const controller = new AbortController();
   const cancelled = input?.cancelled === true;
   if (cancelled) controller.abort();
@@ -495,8 +537,11 @@ function makeCtx(input?: CtxIn): DrainableCtx {
     progress(message) {
       progress.push(message);
     },
+    checkpoint(value) {
+      state = value;
+    },
     drain() {
-      return { private: outPrivate, warnings, progress };
+      return { private: outPrivate, warnings, progress, state };
     },
   };
 }
@@ -504,31 +549,26 @@ function makeCtx(input?: CtxIn): DrainableCtx {
 /**
  * Adapt a ctx-threaded handler to the raw form: parse the `{ value, ctx }`
  * envelope the addon sends, build a {@link HandlerCtx}, run the handler, and
- * return `{ value, ctx: { private, warnings } }`. `reviveSchema` (when given)
+ * return `{ value, ctx }`, or `{ error, ctx }` if it threw, so that what it recorded
+ * on the ctx before failing still reaches Terraform. `reviveSchema` (when given)
  * revives `z.set` arrays in the value before the handler sees it.
  */
 function ctxAdapt<V, R>(
   reviveSchema: z.ZodType | undefined,
-  fn: (value: V, ctx: HandlerCtx) => Promise<R>,
+  fn: (value: V, ctx: ResourceCtx<unknown>) => Promise<R>,
 ): RawHandler {
   return async (err, input) => {
     if (err) throw err;
     const env = JSON.parse(input) as { value: unknown; ctx?: CtxIn };
     const value = (reviveSchema ? reviveSets<V>(reviveSchema, env.value) : (env.value as V)) as V;
     const ctx = makeCtx(env.ctx);
-    const result = await fn(value, ctx);
-    const drained = ctx.drain();
-    return JSON.stringify(
-      {
-        value: result ?? null,
-        ctx: {
-          private: drained.private,
-          warnings: drained.warnings,
-          progress: drained.progress,
-        },
-      },
-      setReplacer,
-    );
+    let outcome: { value: unknown } | { error: string };
+    try {
+      outcome = { value: (await fn(value, ctx)) ?? null };
+    } catch (e) {
+      outcome = { error: e instanceof Error ? e.message : String(e) };
+    }
+    return JSON.stringify({ ...outcome, ctx: ctx.drain() }, setReplacer);
   };
 }
 
@@ -537,8 +577,8 @@ function validateAdapter<C>(validate: Validate<C> | undefined, schema?: z.ZodTyp
   return async (err, input) => {
     if (err) throw err;
     if (!validate) return "[]";
-    const parsed = JSON.parse(input);
-    const config = (schema ? reviveSets<C>(schema, parsed) : (parsed as C)) as C;
+    const parsed = parseDraft(input);
+    const config = (schema ? reviveDraft<C>(schema, parsed) : parsed) as Draft<C>;
     const diagnostics = (await validate(config)) ?? [];
     return JSON.stringify(diagnostics);
   };
@@ -624,10 +664,13 @@ export class Provider {
   /** Register a managed resource under `typeName`. */
   resource<S extends z.ZodObject<z.ZodRawShape>>(typeName: string, def: Resource<S>): this {
     type M = z.infer<S>;
-    const create = ctxAdapt<M, M>(def.schema, (planned, ctx) =>
-      def
-        .create(planned, ctx)
-        .then((s) => validateOut(def.schema, s, `resource ${typeName} create`)),
+    // The object exists once the handler returns, even if its result is unusable.
+    const created = (result: M, op: string, ctx: ResourceCtx<unknown>): M => {
+      if (result) ctx.checkpoint(result);
+      return validateOut(def.schema, result, `resource ${typeName} ${op}`);
+    };
+    const create = ctxAdapt<M, M>(def.schema, async (planned, ctx) =>
+      created(await def.create(planned, ctx), "create", ctx),
     );
     const read = ctxAdapt<M, M | null>(def.schema, async (current, ctx) => {
       if (!def.read) return current;
@@ -642,7 +685,7 @@ export class Provider {
       }
       const planned = reviveSets<M>(def.schema, raw.planned);
       const prior = reviveSets<M>(def.schema, raw.prior);
-      return validateOut(def.schema, await def.update(planned, prior, ctx), `resource ${typeName} update`);
+      return created(await def.update(planned, prior, ctx), "update", ctx);
     });
     const del = ctxAdapt<M, null>(def.schema, async (prior, ctx) => {
       if (def.delete) await def.delete(prior, ctx);
@@ -675,7 +718,7 @@ export class Provider {
     const quotients = transformFields(def.schema);
     const modifyPlan: RawHandler = async (err, input) => {
       if (err) throw err;
-      const { prior, proposed } = JSON.parse(input) as {
+      const { prior, proposed } = parseDraft(input) as {
         prior: Record<string, unknown> | null;
         proposed: Record<string, unknown> | null;
       };
@@ -684,7 +727,10 @@ export class Provider {
       const keepPrior: Path[] = [];
       if (def.modifyPlan) {
         const mods =
-          (await def.modifyPlan(prior as z.infer<S> | null, proposed as z.infer<S>)) ?? {};
+          (await def.modifyPlan(
+            prior && reviveSets<M>(def.schema, prior),
+            reviveDraft<M>(def.schema, proposed),
+          )) ?? {};
         replace.push(...(mods.replace ?? []));
         unknown.push(...(mods.unknown ?? []));
         keepPrior.push(...(mods.keepPrior ?? []));
@@ -947,7 +993,7 @@ export class Provider {
     const plan: RawHandler = async (err, input) => {
       if (err) throw err;
       if (!def.plan) return "[]";
-      const config = reviveSets<M>(def.schema, JSON.parse(input));
+      const config = reviveDraft<M>(def.schema, parseDraft(input));
       try {
         await def.plan(config);
         return "[]";

@@ -114,7 +114,10 @@ impl Cf {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let text = resp.text().await.map_err(|e| res_err("read DNS record", e))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| res_err("read DNS record", e))?;
         let json: JsonValue = facet_json::from_str(&text)
             .map_err(|e| res_err("read DNS record: invalid JSON from Cloudflare", e))?;
         if !is_success(&json) {
@@ -255,7 +258,11 @@ fn obj_i64(v: &JsonValue, key: &str) -> Option<i64> {
 }
 
 fn obj_str_vec(v: &JsonValue, key: &str) -> Vec<String> {
-    let Some(arr) = v.as_object().and_then(|o| o.get(key)).and_then(|x| x.as_array()) else {
+    let Some(arr) = v
+        .as_object()
+        .and_then(|o| o.get(key))
+        .and_then(|x| x.as_array())
+    else {
         return Vec::new();
     };
     (0..arr.len())

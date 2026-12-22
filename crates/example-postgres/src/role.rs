@@ -12,7 +12,8 @@ use deadpool_postgres::Object;
 use facet::Facet;
 use terraform_provider::terraform;
 use terraform_runtime::{
-    async_trait, Ctx, DataSourceError, DataSourceList, Diag, Resource, ResourceError,
+    async_trait, Computed, Ctx, DataSourceError, DataSourceList, Diag, Draft, Resource,
+    ResourceCtx, ResourceError, TfValue,
 };
 
 use crate::config::Pg;
@@ -50,8 +51,7 @@ pub struct RoleModel {
     pub password: Option<String>,
 
     /// The role's catalog OID. Computed.
-    #[facet(terraform::computed)]
-    pub oid: i64,
+    pub oid: Computed<i64>,
 }
 
 /// Render the `WITH …` attribute clause shared by `CREATE`/`ALTER ROLE`.
@@ -117,25 +117,26 @@ pub struct RoleResource {
 impl Resource for RoleResource {
     type Model = RoleModel;
 
-    async fn validate(&self, _ctx: &mut Ctx, config: RoleModel) -> Vec<Diag> {
-        let mut diags = Vec::new();
-        if config.name.trim().is_empty() {
-            diags.push(Diag::error("invalid role name", "name must not be empty").at(["name"]));
-        } else if config.name.starts_with("pg_") {
-            diags.push(
-                Diag::error(
-                    "reserved role name",
-                    "role names beginning with `pg_` are reserved by PostgreSQL",
-                )
-                .at(["name"]),
-            );
+    async fn validate(_ctx: &mut Ctx, config: Draft<RoleModel>) -> Vec<Diag> {
+        let TfValue::Known(name) = config.get::<String>("name") else {
+            return Vec::new();
+        };
+        if name.trim().is_empty() {
+            return vec![Diag::error("invalid role name", "name must not be empty").at(["name"])];
         }
-        diags
+        if name.starts_with("pg_") {
+            return vec![Diag::error(
+                "reserved role name",
+                "role names beginning with `pg_` are reserved by PostgreSQL",
+            )
+            .at(["name"])];
+        }
+        Vec::new()
     }
 
     async fn create(
         &self,
-        _ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<RoleModel>,
         mut planned: RoleModel,
     ) -> Result<RoleModel, ResourceError> {
         let db = self.pg.get().await.map_err(|e| res_err("connect", e))?;
@@ -146,13 +147,15 @@ impl Resource for RoleResource {
         ))
         .await
         .map_err(|e| res_err("failed to create role", e))?;
-        planned.oid = fetch_oid(&db, &planned.name).await?;
+        // It exists now, even if reading it back fails.
+        ctx.checkpoint(&planned);
+        planned.oid = fetch_oid(&db, &planned.name).await?.into();
         Ok(planned)
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<RoleModel>,
         mut planned: RoleModel,
         _prior: RoleModel,
     ) -> Result<RoleModel, ResourceError> {
@@ -164,7 +167,7 @@ impl Resource for RoleResource {
         ))
         .await
         .map_err(|e| res_err("failed to alter role", e))?;
-        planned.oid = fetch_oid(&db, &planned.name).await?;
+        planned.oid = fetch_oid(&db, &planned.name).await?.into();
         Ok(planned)
     }
 
@@ -184,7 +187,7 @@ impl Resource for RoleResource {
         let Some(row) = row else { return Ok(None) };
         // Only the computed `oid` is refreshed; the configured flags are left as
         // stored so an omitted (null) flag does not drift to its catalog value.
-        current.oid = row.get(0);
+        current.oid = Computed::Known(row.get(0));
         Ok(Some(current))
     }
 
@@ -214,7 +217,7 @@ impl Resource for RoleResource {
             create_db: Some(row.get(3)),
             create_role: Some(row.get(4)),
             password: None,
-            oid: row.get(0),
+            oid: Computed::Known(row.get(0)),
         })
     }
 }
@@ -222,28 +225,30 @@ impl Resource for RoleResource {
 // --- pg_roles: a plural list data source -----------------------------------
 //
 // A dedicated, secret-free model (so the lookup never surfaces a `password`
-// field). The `shared` search key makes `name` an optional filter and the
-// projection wraps the matches in a computed `results = list(object(...))`.
+// field). The matches are published as a computed `results = list(object(...))`.
 
-/// One element of the `pg_roles` list, and the query shape.
+/// Filters for `pg_roles`.
+#[derive(Facet)]
+pub struct RoleFilter {
+    /// Exact-match filter on role name. Omit to list every role.
+    pub name: Option<String>,
+}
+
+/// One element of the `pg_roles` list.
 #[derive(Facet)]
 #[facet(terraform::data_source("pg_role"))]
-pub struct RoleQuery {
-    /// Optional exact-match filter on role name. Omit to list every role.
-    #[facet(terraform::search_key(shared))]
+pub struct RoleSummary {
+    /// Role name.
     pub name: String,
 
     /// The role's catalog OID. Computed.
-    #[facet(terraform::computed)]
-    pub oid: i64,
+    pub oid: Computed<i64>,
 
     /// Whether the role can log in. Computed.
-    #[facet(terraform::computed)]
-    pub can_login: bool,
+    pub can_login: Computed<bool>,
 
     /// Whether the role is a superuser. Computed.
-    #[facet(terraform::computed)]
-    pub superuser: bool,
+    pub superuser: Computed<bool>,
 }
 
 /// The `pg_roles` list handler.
@@ -253,38 +258,31 @@ pub struct RolesDataSource {
 
 #[async_trait]
 impl DataSourceList for RolesDataSource {
-    type Model = RoleQuery;
+    type Query = RoleFilter;
+    type Model = RoleSummary;
 
     async fn list(
         &self,
         _ctx: &mut Ctx,
-        query: RoleQuery,
-    ) -> Result<Vec<RoleQuery>, DataSourceError> {
+        query: RoleFilter,
+    ) -> Result<Vec<RoleSummary>, DataSourceError> {
         let db = self.pg.get().await.map_err(|e| ds_err("connect", e))?;
-        // An unset search key arrives as the zero value (empty string) → list all.
-        let rows = if query.name.is_empty() {
-            db.query(
-                "SELECT rolname, oid::int8, rolcanlogin, rolsuper FROM pg_roles ORDER BY rolname",
-                &[],
-            )
-            .await
-        } else {
-            db.query(
+        let rows = db
+            .query(
                 "SELECT rolname, oid::int8, rolcanlogin, rolsuper FROM pg_roles \
-                 WHERE rolname = $1 ORDER BY rolname",
+                 WHERE $1::text IS NULL OR rolname = $1 ORDER BY rolname",
                 &[&query.name],
             )
             .await
-        }
-        .map_err(|e| ds_err("failed to list roles", e))?;
+            .map_err(|e| ds_err("failed to list roles", e))?;
 
         Ok(rows
             .into_iter()
-            .map(|row| RoleQuery {
+            .map(|row| RoleSummary {
                 name: row.get(0),
-                oid: row.get(1),
-                can_login: row.get(2),
-                superuser: row.get(3),
+                oid: Computed::Known(row.get(1)),
+                can_login: Computed::Known(row.get(2)),
+                superuser: Computed::Known(row.get(3)),
             })
             .collect())
     }

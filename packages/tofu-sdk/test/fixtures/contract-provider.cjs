@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+// Fixture for contract.test.mjs: one resource per contract with a real engine.
+const { z } = require("zod");
+const { Provider, UNKNOWN, isKnown } = require("../../dist/index.js");
+
+new Provider()
+  // Fails after the remote object exists.
+  .resource("contract_flaky", {
+    schema: z.object({
+      mode: z.string(),
+      id: z.string().meta({ computed: true }),
+      tag: z.string().meta({ computed: true }),
+    }),
+    async create(planned, ctx) {
+      const id = "i-123";
+      ctx.setPrivate("etag-1");
+      if (planned.mode === "forgets") return { ...planned, id };
+      ctx.checkpoint({ ...planned, id });
+      if (planned.mode === "throws") throw new Error("tagging failed");
+      return { ...planned, id, tag: "tagged" };
+    },
+    async update(planned, _prior, ctx) {
+      if (ctx.private !== "etag-1") throw new Error("private state was lost");
+      if (planned.mode === "throws") throw new Error("update failed");
+      return planned;
+    },
+  })
+  // Tells unknown from unset, in both hooks that can see either.
+  .resource("contract_draft", {
+    schema: z.object({ name: z.string(), note: z.string().optional() }),
+    async create(planned) {
+      return planned;
+    },
+    validate(config) {
+      if (config.note !== null) throw new Error("note is unset, not unknown");
+      if (config.name !== UNKNOWN && !isKnown(config.name)) throw new Error("name is set");
+      return config.name === "" ? [{ summary: "name must not be empty" }] : [];
+    },
+    async modifyPlan(_prior, proposed) {
+      if (proposed.name === null) throw new Error("unknown name arrived as null");
+    },
+  })
+  // A quotient (case-insensitive) that forces replacement.
+  .resource("contract_quotient", {
+    schema: z.object({
+      host: z
+        .string()
+        .transform((s) => s.toLowerCase())
+        .meta({ forceNew: true }),
+      id: z.string().meta({ computed: true }),
+    }),
+    async create(planned) {
+      return { ...planned, id: `id-${planned.host}` };
+    },
+  })
+  // `.optional()` and `.default()` round-trip through a handler that returns its input.
+  .resource("contract_defaults", {
+    schema: z.object({
+      region: z.string().default("eu"),
+      note: z.string().optional(),
+    }),
+    async create(planned) {
+      if ("note" in planned) throw new Error("an unset optional must be absent");
+      return planned;
+    },
+    async update(planned) {
+      return planned;
+    },
+  })
+  .serve();

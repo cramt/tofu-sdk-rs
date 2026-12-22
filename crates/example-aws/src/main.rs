@@ -11,11 +11,10 @@
 //! (the *meta*) handed to every handler, which stamps the region onto every
 //! bucket it creates.
 //!
-//! It demonstrates **data sources projected from the same model**: the `Bucket`
-//! struct carries both `terraform::resource` and `terraform::data_source`
-//! markers, and its `search_key` fields drive two read-only lookups — a singular
-//! `data "aws_s3_bucket"` keyed by the unique `arn` (one object) and a plural
-//! `data "aws_s3_buckets"` keyed by the generic `name` (a `results` list).
+//! It demonstrates **data sources over the same model**: a singular
+//! `data "aws_s3_bucket"` looked up by `arn` (one object) and a plural
+//! `data "aws_s3_buckets"` filtered by `name` (a `results` list). Each declares its
+//! inputs as its own `Query` type.
 //!
 //! It demonstrates an **ephemeral resource** `aws_session_token`: a short-lived
 //! credential minted for the duration of a run and never written to state,
@@ -34,9 +33,10 @@ use std::time::Duration;
 use facet::Facet;
 use terraform_provider::terraform;
 use terraform_runtime::{
-    async_trait, serve, Action, ActionError, Ctx, DataSource, DataSourceError, DataSourceList,
-    Ephemeral, EphemeralError, Function, FunctionError, ListError, ListItem, ListResource,
-    Provider, Resource, ResourceError, StateBackend, StateStore, StateStoreError, VariadicFunction,
+    async_trait, serve, Action, ActionError, Computed, Ctx, DataSource, DataSourceError,
+    DataSourceList, Draft, Ephemeral, EphemeralError, Function, FunctionError, ListError, ListItem,
+    ListResource, Provider, Resource, ResourceCtx, ResourceError, StateBackend, StateStore,
+    StateStoreError, TfValue, VariadicFunction,
 };
 
 /// Provider-level configuration.
@@ -56,40 +56,27 @@ struct AwsClient {
 
 /// An S3-bucket-like resource — and, via the same model, a data source.
 ///
-/// The `#[facet(terraform::data_source)]` marker and the `search_key` fields
-/// project this one model into data sources too: looking a bucket up by its
-/// unique `arn` (`exclusive`) yields a single object, while looking up by the
-/// generic `name` (`shared`) yields a list. The resource dispositions
-/// (`required`/`force_new`/`computed`) and the data source projection are
-/// independent — a field can be computed on the resource yet an input on a data
-/// source.
+/// Which fields are inputs of a data source is up to that data source's `Query`,
+/// independent of their role on the resource.
 #[derive(Facet)]
 #[facet(terraform::resource("aws_s3_bucket"))]
 #[facet(terraform::data_source("aws_s3_bucket"))]
 #[allow(dead_code)]
 struct Bucket {
-    /// The globally-unique name of the bucket. A generic data source key:
-    /// looking up by name may match any number of buckets. A non-`Option` field
-    /// is inferred required — no `required` marker needed.
+    /// The globally-unique name of the bucket. A plain field is required.
     #[facet(terraform::force_new)]
-    #[facet(terraform::search_key(shared))]
     name: String,
 
-    /// The ARN, derived from the name after creation. A unique data source key:
-    /// looking up by arn matches at most one bucket.
-    #[facet(terraform::computed)]
-    #[facet(terraform::search_key(exclusive))]
-    arn: String,
+    /// The ARN, derived from the name after creation.
+    arn: Computed<String>,
 
     /// The region the bucket lives in, taken from provider configuration.
-    #[facet(terraform::computed)]
-    region: String,
+    region: Computed<String>,
 
     /// Which handler last wrote this resource: `"created"` or `"updated"`. It
     /// lets the `tofu test` suite observe whether a change replaced the bucket
     /// (the create path runs again) or updated it in place.
-    #[facet(terraform::computed)]
-    last_action: String,
+    last_action: Computed<String>,
 
     /// Free-form tags.
     tags: Option<HashMap<String, String>>,
@@ -104,9 +91,9 @@ impl BucketResource {
     /// Fill the computed attributes from the (known) name and configured region,
     /// recording which lifecycle handler ran in `last_action`.
     fn computed(&self, mut bucket: Bucket, action: &str) -> Bucket {
-        bucket.arn = format!("arn:aws:s3:::{}", bucket.name);
-        bucket.region = self.client.region.clone();
-        bucket.last_action = action.to_string();
+        bucket.arn = format!("arn:aws:s3:::{}", bucket.name).into();
+        bucket.region = self.client.region.clone().into();
+        bucket.last_action = action.to_string().into();
         bucket
     }
 }
@@ -115,13 +102,17 @@ impl BucketResource {
 impl Resource for BucketResource {
     type Model = Bucket;
 
-    async fn create(&self, _ctx: &mut Ctx, planned: Bucket) -> Result<Bucket, ResourceError> {
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Bucket>,
+        planned: Bucket,
+    ) -> Result<Bucket, ResourceError> {
         Ok(self.computed(planned, "created"))
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<Bucket>,
         planned: Bucket,
         _prior: Bucket,
     ) -> Result<Bucket, ResourceError> {
@@ -150,8 +141,7 @@ struct Locker {
     /// Whether `create` observed a non-empty secret. A computed witness that the
     /// write-only value genuinely reached the handler — even though `secret`
     /// itself is null in state.
-    #[facet(terraform::computed)]
-    has_secret: bool,
+    has_secret: Computed<bool>,
 
     /// A superseded alias for `name`, kept only to demonstrate the `deprecated`
     /// schema flag (the engine surfaces it as a deprecation warning).
@@ -167,18 +157,30 @@ struct LockerResource;
 impl Resource for LockerResource {
     type Model = Locker;
 
-    async fn create(&self, _ctx: &mut Ctx, mut planned: Locker) -> Result<Locker, ResourceError> {
-        planned.has_secret = planned.secret.as_deref().is_some_and(|s| !s.is_empty());
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Locker>,
+        mut planned: Locker,
+    ) -> Result<Locker, ResourceError> {
+        planned.has_secret = planned
+            .secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            .into();
         Ok(planned)
     }
 
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<Locker>,
         mut planned: Locker,
         _prior: Locker,
     ) -> Result<Locker, ResourceError> {
-        planned.has_secret = planned.secret.as_deref().is_some_and(|s| !s.is_empty());
+        planned.has_secret = planned
+            .secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            .into();
         Ok(planned)
     }
 }
@@ -220,7 +222,7 @@ impl ListResource for LockerList {
                     Locker {
                         name: name.to_string(),
                         secret: None,
-                        has_secret: false,
+                        has_secret: false.into(),
                         legacy_name: None,
                     },
                 )
@@ -250,11 +252,10 @@ impl Action for Publish {
     type Config = PublishConfig;
 
     async fn validate(
-        &self,
         _ctx: &mut Ctx,
-        config: PublishConfig,
+        config: Draft<PublishConfig>,
     ) -> Vec<terraform_runtime::Diag> {
-        if config.topic.is_empty() {
+        if config.get::<String>("topic") == TfValue::Known(String::new()) {
             return vec![terraform_runtime::Diag::error(
                 "topic must not be empty",
                 "set a non-empty `topic` for the publish action",
@@ -275,58 +276,73 @@ impl Action for Publish {
 /// The strip-prefix used to derive a bucket name from its ARN, and vice versa.
 const ARN_PREFIX: &str = "arn:aws:s3:::";
 
-/// The singular `aws_s3_bucket` data source: look a bucket up by its unique
-/// `arn` (the `exclusive` search key) and resolve to one object. Shares the
-/// `Bucket` model and the configured `AwsClient` with the resource.
+/// How to look one bucket up. Its fields are the data source's inputs; every other
+/// `Bucket` field becomes a computed output.
+#[derive(Facet)]
+struct BucketArn {
+    arn: String,
+}
+
+/// The singular `aws_s3_bucket` data source: one bucket by its unique `arn`. Shares
+/// the `Bucket` model and the configured `AwsClient` with the resource.
 struct BucketByArn {
     client: Arc<AwsClient>,
 }
 
 #[async_trait]
 impl DataSource for BucketByArn {
+    type Query = BucketArn;
     type Model = Bucket;
 
-    async fn read(&self, _ctx: &mut Ctx, mut query: Bucket) -> Result<Bucket, DataSourceError> {
-        // The query arrives with `arn` set (the exclusive key); recover the rest.
-        query.name = query
-            .arn
-            .strip_prefix(ARN_PREFIX)
-            .unwrap_or(&query.arn)
-            .to_string();
-        query.region = self.client.region.clone();
-        query.last_action = "read".to_string();
-        Ok(query)
+    async fn read(&self, _ctx: &mut Ctx, query: BucketArn) -> Result<Bucket, DataSourceError> {
+        let name = query.arn.strip_prefix(ARN_PREFIX).unwrap_or(&query.arn);
+        Ok(Bucket {
+            name: name.to_string(),
+            region: self.client.region.clone().into(),
+            last_action: "read".to_string().into(),
+            tags: None,
+            arn: query.arn.into(),
+        })
     }
 }
 
-/// The plural `aws_s3_buckets` data source: look buckets up by the generic
-/// `name` (the `shared` search key) and resolve to a `results` list. The example
-/// has no backing store, so it synthesizes a couple of matches to demonstrate
-/// the list shape.
+/// How to filter buckets.
+#[derive(Facet)]
+struct BucketFilter {
+    /// Only buckets with this name, or this name plus a suffix.
+    name: Option<String>,
+}
+
+/// The plural `aws_s3_buckets` data source: any number of buckets, as a `results`
+/// list. The example has no backing store, so it synthesizes a couple of matches.
 struct BucketsByName {
     client: Arc<AwsClient>,
 }
 
 #[async_trait]
 impl DataSourceList for BucketsByName {
+    type Query = BucketFilter;
     type Model = Bucket;
 
-    async fn list(&self, _ctx: &mut Ctx, query: Bucket) -> Result<Vec<Bucket>, DataSourceError> {
-        let region = self.client.region.clone();
-        let matches = ["", "-staging"]
+    async fn list(
+        &self,
+        _ctx: &mut Ctx,
+        query: BucketFilter,
+    ) -> Result<Vec<Bucket>, DataSourceError> {
+        let base = query.name.unwrap_or_else(|| "bucket".to_string());
+        Ok(["", "-staging"]
             .iter()
             .map(|suffix| {
-                let name = format!("{}{suffix}", query.name);
+                let name = format!("{base}{suffix}");
                 Bucket {
-                    arn: format!("{ARN_PREFIX}{name}"),
-                    region: region.clone(),
-                    last_action: "read".to_string(),
+                    arn: format!("{ARN_PREFIX}{name}").into(),
+                    region: self.client.region.clone().into(),
+                    last_action: "read".to_string().into(),
                     tags: None,
                     name,
                 }
             })
-            .collect();
-        Ok(matches)
+            .collect())
     }
 }
 
@@ -393,9 +409,8 @@ struct SessionToken {
 
     /// The minted, short-lived token. Computed by `open`, never persisted to
     /// state, and marked sensitive so it is redacted in logs.
-    #[facet(terraform::computed)]
     #[facet(terraform::sensitive)]
-    token: String,
+    token: Computed<String>,
 }
 
 /// The handler for the `aws_session_token` ephemeral resource, holding the
@@ -418,7 +433,7 @@ impl Ephemeral for SessionTokenEphemeral {
     ) -> Result<SessionToken, EphemeralError> {
         // A real provider would call STS; synthesize a token to stay
         // deterministic and self-contained.
-        config.token = format!("tok-{}-{}", config.role, self.client.region);
+        config.token = format!("tok-{}-{}", config.role, self.client.region).into();
         // `close`/`renew` get only the private bytes — stash what they need.
         ctx.set_private(config.role.clone().into_bytes());
         ctx.renew_after(TOKEN_TTL / 2);

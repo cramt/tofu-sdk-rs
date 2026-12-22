@@ -10,12 +10,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use facet::Facet;
-use terraform_codec::{from_value, to_value};
-use terraform_value::Value;
+use terraform_codec::{from_value, to_value, TypedError};
+use terraform_value::{NotYetKnown, Value};
 
 use crate::normalize::Canon;
 
-use crate::ctx::{current_ctx, Ctx};
+use crate::builder::BoxFuture;
+use crate::ctx::{current_ctx, Ctx, ResourceCtx};
+use crate::draft::Draft;
 
 /// An error returned by a resource operation, surfaced to Terraform as an error
 /// diagnostic.
@@ -80,6 +82,12 @@ impl From<&str> for ResourceError {
 impl From<String> for ResourceError {
     fn from(s: String) -> Self {
         ResourceError::new(s)
+    }
+}
+
+impl From<NotYetKnown> for ResourceError {
+    fn from(e: NotYetKnown) -> Self {
+        ResourceError::new(e.to_string())
     }
 }
 
@@ -184,6 +192,20 @@ pub enum PathStep {
     Index(i64),
     /// Descend into a map entry by key.
     Key(String),
+}
+
+impl PathStep {
+    /// The value one step into `value`, if it is there.
+    pub(crate) fn descend<'a>(&self, value: &'a Value) -> Option<&'a Value> {
+        match (self, value) {
+            (PathStep::Attribute(name), Value::Object(fields)) => fields.get(name),
+            (PathStep::Index(index), Value::List(items) | Value::Set(items)) => {
+                items.get(usize::try_from(*index).ok()?)
+            }
+            (PathStep::Key(key), Value::Map(entries)) => entries.get(key),
+            _ => None,
+        }
+    }
 }
 
 /// A path to a (possibly nested) attribute within a resource's planned value — a
@@ -298,11 +320,17 @@ pub trait Resource: Send + Sync + 'static {
     const SCHEMA_VERSION: i64 = 0;
 
     /// Create the resource from its planned state and return the new state with
-    /// computed attributes filled in. Use `ctx` to emit success warnings, persist
-    /// private state, or observe cancellation.
+    /// computed attributes filled in; the runtime reports any left unknown. Use
+    /// `ctx` to emit success warnings, persist private state, or observe
+    /// cancellation.
+    ///
+    /// If creating takes several steps, call
+    /// [`ctx.checkpoint`](ResourceCtx::checkpoint) as soon as the remote object
+    /// exists. Should a later step fail, Terraform then knows about the object and
+    /// replaces it on the next apply, instead of forgetting it.
     async fn create(
         &self,
-        ctx: &mut Ctx,
+        ctx: &mut ResourceCtx<Self::Model>,
         planned: Self::Model,
     ) -> Result<Self::Model, ResourceError>;
 
@@ -317,10 +345,12 @@ pub trait Resource: Send + Sync + 'static {
         Ok(Some(current))
     }
 
-    /// Update an existing resource to its planned state. Defaults to an error.
+    /// Update an existing resource to its planned state. If it fails, state stays at
+    /// the last [`ctx.checkpoint`](ResourceCtx::checkpoint), or at `prior` without
+    /// one. Defaults to an error.
     async fn update(
         &self,
-        _ctx: &mut Ctx,
+        _ctx: &mut ResourceCtx<Self::Model>,
         _planned: Self::Model,
         _prior: Self::Model,
     ) -> Result<Self::Model, ResourceError> {
@@ -336,7 +366,8 @@ pub trait Resource: Send + Sync + 'static {
 
     /// Import an existing resource by its ID, returning the imported state.
     /// Terraform refreshes it with [`read`](Resource::read) immediately after, so
-    /// returning just enough to identify it (e.g. the ID-bearing fields) is fine.
+    /// returning just enough to identify it is fine; leave the other computed
+    /// fields [`Computed::Unknown`](terraform_value::Computed::Unknown).
     /// Defaults to an error (import unsupported).
     async fn import(&self, _ctx: &mut Ctx, _id: String) -> Result<Self::Model, ResourceError> {
         Err(ResourceError::new("this resource does not support import"))
@@ -360,10 +391,12 @@ pub trait Resource: Send + Sync + 'static {
 
     /// Validate the resource configuration, returning any diagnostics (errors
     /// and/or warnings, optionally pointed at an attribute via [`Diag::at`]).
-    /// Runs early, before planning. Attributes the user did not set — or whose
-    /// values are not yet known (references to other resources) — arrive as
-    /// their zero value, so guard accordingly. Defaults to no diagnostics.
-    async fn validate(&self, _ctx: &mut Ctx, _config: Self::Model) -> Vec<Diag> {
+    ///
+    /// Runs before the provider is configured (that is all `tofu validate` does),
+    /// so there is no `self`: a check that needs the API belongs in
+    /// [`modify_plan`](Resource::modify_plan). Values can still be unknown, which
+    /// [`Draft`] makes explicit. Defaults to no diagnostics.
+    async fn validate(_ctx: &mut Ctx, _config: Draft<Self::Model>) -> Vec<Diag> {
         Vec::new()
     }
 
@@ -375,16 +408,13 @@ pub trait Resource: Send + Sync + 'static {
     /// top-level one.
     ///
     /// `prior` is the current state (`None` on create); `proposed` is the planned
-    /// model. Both decode through the zero-value rule, so a computed field that
-    /// planned as *unknown* reads here as its zero value — to read the
-    /// known/unknown/null distinction (e.g. to drive a plan decision off whether a
-    /// value is yet known), type that field [`TfValue<T>`](terraform_value::TfValue).
-    /// Defaults to no modifications.
+    /// model, in which config values may still be unknown (see [`Draft`]). Not
+    /// called when destroying. Defaults to no modifications.
     async fn modify_plan(
         &self,
         _ctx: &mut Ctx,
         _prior: Option<Self::Model>,
-        _proposed: Self::Model,
+        _proposed: Draft<Self::Model>,
     ) -> Result<PlanModifications, ResourceError> {
         Ok(PlanModifications::default())
     }
@@ -495,17 +525,36 @@ impl<R: Resource> ResourceAdapter<R> {
     }
 }
 
-/// Convert a codec/decoding error into diagnostics.
+/// Convert a typed decode error into a diagnostic pointed at its attribute.
+pub(crate) fn decode_diag(context: &str, e: TypedError) -> Diagnostics {
+    vec![Diag::error(format!("failed to {context}"), e.to_string()).at(e.path)]
+}
+
+/// Decode `value` into a handler's typed input.
+pub(crate) fn decode<T: Facet<'static>>(context: &str, value: &Value) -> Result<T, Diagnostics> {
+    from_value(value).map_err(|e| decode_diag(context, e))
+}
+
+/// Convert a codec error into diagnostics.
 pub(crate) fn codec_diag(context: &str, e: impl std::fmt::Display) -> Diagnostics {
     vec![Diag::error(format!("failed to {context}"), e.to_string())]
+}
+
+/// `R`'s validation, callable before any `R` exists.
+pub(crate) fn validate_resource<R: Resource>(config: Value) -> BoxFuture<Diagnostics> {
+    Box::pin(async move {
+        match Draft::new("decode config for validation", config) {
+            Ok(draft) => R::validate(&mut current_ctx(), draft).await,
+            Err(diags) => diags,
+        }
+    })
 }
 
 #[async_trait]
 impl<R: Resource> DynResource for ResourceAdapter<R> {
     async fn create(&self, planned: Value) -> Result<Value, Diagnostics> {
-        let mut ctx = current_ctx();
-        let model: R::Model =
-            from_value(&planned).map_err(|e| codec_diag("decode planned state", e))?;
+        let mut ctx = ResourceCtx::new(current_ctx());
+        let model: R::Model = decode("decode planned state", &planned)?;
         let result = self
             .inner
             .create(&mut ctx, model)
@@ -516,8 +565,7 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
 
     async fn read(&self, current: Value) -> Result<Option<Value>, Diagnostics> {
         let mut ctx = current_ctx();
-        let model: R::Model =
-            from_value(&current).map_err(|e| codec_diag("decode current state", e))?;
+        let model: R::Model = decode("decode current state", &current)?;
         match self
             .inner
             .read(&mut ctx, model)
@@ -532,11 +580,9 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
     }
 
     async fn update(&self, planned: Value, prior: Value) -> Result<Value, Diagnostics> {
-        let mut ctx = current_ctx();
-        let planned_model: R::Model =
-            from_value(&planned).map_err(|e| codec_diag("decode planned state", e))?;
-        let prior_model: R::Model =
-            from_value(&prior).map_err(|e| codec_diag("decode prior state", e))?;
+        let mut ctx = ResourceCtx::new(current_ctx());
+        let planned_model: R::Model = decode("decode planned state", &planned)?;
+        let prior_model: R::Model = decode("decode prior state", &prior)?;
         let result = self
             .inner
             .update(&mut ctx, planned_model, prior_model)
@@ -547,8 +593,7 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
 
     async fn delete(&self, prior: Value) -> Result<(), Diagnostics> {
         let mut ctx = current_ctx();
-        let model: R::Model =
-            from_value(&prior).map_err(|e| codec_diag("decode prior state", e))?;
+        let model: R::Model = decode("decode prior state", &prior)?;
         self.inner
             .delete(&mut ctx, model)
             .await
@@ -576,11 +621,7 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
     }
 
     async fn validate(&self, config: Value) -> Diagnostics {
-        let mut ctx = current_ctx();
-        match from_value::<R::Model>(&config) {
-            Ok(model) => self.inner.validate(&mut ctx, model).await,
-            Err(e) => codec_diag("decode config for validation", e),
-        }
+        validate_resource::<R>(config).await
     }
 
     async fn modify_plan(
@@ -591,14 +632,11 @@ impl<R: Resource> DynResource for ResourceAdapter<R> {
         let mut ctx = current_ctx();
         let prior_model = match &prior {
             Value::Null => None,
-            _ => Some(
-                from_value::<R::Model>(&prior).map_err(|e| codec_diag("decode prior state", e))?,
-            ),
+            _ => Some(decode("decode prior state", &prior)?),
         };
-        let proposed_model: R::Model =
-            from_value(&proposed).map_err(|e| codec_diag("decode proposed state", e))?;
+        let proposed = Draft::new("decode proposed state", proposed)?;
         self.inner
-            .modify_plan(&mut ctx, prior_model, proposed_model)
+            .modify_plan(&mut ctx, prior_model, proposed)
             .await
             .map_err(Diagnostics::from)
     }

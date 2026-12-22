@@ -1,134 +1,94 @@
 //! Write-only attribute handling.
 //!
-//! A `write_only` attribute is an apply-time input (typically a secret) that is
+//! A write-only attribute is an apply-time input (typically a secret) that is
 //! **never persisted to state**. Terraform sends its real value in the *config*
 //! of a plan/apply, but the prior/planned/new state always carry it as null. The
-//! provider must honour that: every state it returns — and the planned state —
-//! has write-only attributes nulled, while a handler still needs the real value
-//! at apply time.
-//!
-//! Two operations cover this:
+//! provider must honour that: every state it returns, and the planned state, has
+//! write-only attributes nulled, while a handler still needs the real value at
+//! apply time.
 //!
 //! - [`strip`] nulls every write-only attribute in a value (the state we hand
-//!   back to Terraform), recursing through nested blocks.
-//! - [`merge_from_config`] copies the real write-only values out of the
-//!   apply-time config into the planned value, so a `create`/`update` handler
-//!   receives them before [`strip`] removes them from the result.
-//!
-//! [`block_has`] lets the service skip both walks (and the config decode) for the
-//! overwhelmingly common case of a resource with no write-only attributes.
+//!   back to Terraform).
+//! - [`merge_from_config`] copies the real values out of the apply-time config
+//!   into the planned value, so a `create`/`update` handler receives them before
+//!   [`strip`] removes them from the result.
 
-use terraform_ir::{Block, NestingMode};
+use terraform_ir::{Fields, NestingMode};
 use terraform_value::Value;
 
-/// Does `block` (recursively, through nested blocks) declare any write-only
-/// attribute? If not, the runtime can skip all write-only handling.
-pub fn block_has(block: &Block) -> bool {
-    block.attributes.iter().any(|attr| attr.write_only)
-        || block
-            .nested_blocks
-            .iter()
-            .any(|nested| block_has(&nested.block))
+/// Does the schema declare any write-only attribute, at any depth?
+pub fn declared(fields: Fields<'_>) -> bool {
+    fields.find(&|a| a.disposition.is_write_only()).is_some()
 }
 
-/// Null every write-only attribute in `value`, recursing into nested blocks.
-/// Non-object values pass through untouched.
-pub fn strip(value: &mut Value, block: &Block) {
-    let Value::Object(fields) = value else {
+/// Null every write-only attribute in `value`, at any depth.
+pub fn strip(value: &mut Value, fields: Fields<'_>) {
+    let Value::Object(object) = value else {
         return;
     };
-    for attr in &block.attributes {
-        if attr.write_only {
-            if let Some(slot) = fields.get_mut(&attr.name) {
-                *slot = Value::Null;
-            }
+    for attr in fields.attributes {
+        if attr.disposition.is_write_only() {
+            object.insert(attr.name.clone(), Value::Null);
         }
     }
-    for nested in &block.nested_blocks {
-        if let Some(child) = fields.get_mut(&nested.name) {
-            walk_block(child, &nested.block, nested.nesting, &mut |v, b| {
-                strip(v, b)
-            });
+    for (name, _, child) in fields.children() {
+        if let Some(value) = object.get_mut(name) {
+            for element in elements_mut(value) {
+                strip(element, child);
+            }
         }
     }
 }
 
-/// Copy write-only attribute values from `config` into `state` so an apply
-/// handler receives the real (never-persisted) value. Recurses into nested
-/// blocks, aligning list elements by index and map entries by key. **Set blocks
-/// are skipped** — set elements have no stable identity to align by, and
-/// Terraform does not allow write-only attributes inside set-nested blocks.
-pub fn merge_from_config(state: &mut Value, config: &Value, block: &Block) {
-    let (Value::Object(state_fields), Value::Object(config_fields)) = (state, config) else {
+/// Copy write-only values from `config` into `state`, aligning list elements by
+/// index and map entries by key. **Set elements are skipped**: they have no stable
+/// identity to align by, and Terraform does not allow write-only attributes inside
+/// them.
+pub fn merge_from_config(state: &mut Value, config: &Value, fields: Fields<'_>) {
+    let (Value::Object(state), Value::Object(config)) = (state, config) else {
         return;
     };
-    for attr in &block.attributes {
-        if attr.write_only {
-            if let Some(value) = config_fields.get(&attr.name) {
-                state_fields.insert(attr.name.clone(), value.clone());
+    for attr in fields.attributes {
+        if attr.disposition.is_write_only() {
+            if let Some(value) = config.get(&attr.name) {
+                state.insert(attr.name.clone(), value.clone());
             }
         }
     }
-    for nested in &block.nested_blocks {
-        let (Some(state_child), Some(config_child)) = (
-            state_fields.get_mut(&nested.name),
-            config_fields.get(&nested.name),
-        ) else {
-            continue;
-        };
-        match nested.nesting {
-            NestingMode::Single => merge_from_config(state_child, config_child, &nested.block),
-            NestingMode::List => {
-                if let (Value::List(state_items), Value::List(config_items)) =
-                    (state_child, config_child)
-                {
-                    for (s, c) in state_items.iter_mut().zip(config_items.iter()) {
-                        merge_from_config(s, c, &nested.block);
-                    }
-                }
+    for (name, nesting, child) in fields.children() {
+        if let (Some(s), Some(c)) = (state.get_mut(name), config.get(name)) {
+            for (s, c) in aligned_mut(s, c, nesting) {
+                merge_from_config(s, c, child);
             }
-            NestingMode::Map => {
-                if let (Value::Map(state_entries), Value::Map(config_entries)) =
-                    (state_child, config_child)
-                {
-                    for (key, s) in state_entries.iter_mut() {
-                        if let Some(c) = config_entries.get(key) {
-                            merge_from_config(s, c, &nested.block);
-                        }
-                    }
-                }
-            }
-            // Set elements can't be aligned; write-only inside a set block is
-            // unsupported by Terraform, so there is nothing to merge.
-            NestingMode::Set => {}
         }
     }
 }
 
-/// Apply `op` to each block-element value per its nesting mode (a single object,
-/// or each element of a list/set/map). Non-matching shapes pass through.
-fn walk_block(
-    value: &mut Value,
-    block: &Block,
+/// The objects of a nested value: itself, or each element of a collection. Empty
+/// for null/unknown.
+pub(crate) fn elements_mut(value: &mut Value) -> Vec<&mut Value> {
+    match value {
+        Value::Object(_) => vec![value],
+        Value::List(items) | Value::Set(items) => items.iter_mut().collect(),
+        Value::Map(entries) => entries.values_mut().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Pair each object of a nested value with its counterpart in `config`.
+pub(crate) fn aligned_mut<'a>(
+    value: &'a mut Value,
+    config: &'a Value,
     nesting: NestingMode,
-    op: &mut dyn FnMut(&mut Value, &Block),
-) {
-    match nesting {
-        NestingMode::Single => op(value, block),
-        NestingMode::List | NestingMode::Set => {
-            if let Value::List(items) | Value::Set(items) = value {
-                for item in items.iter_mut() {
-                    op(item, block);
-                }
-            }
-        }
-        NestingMode::Map => {
-            if let Value::Map(entries) = value {
-                for entry in entries.values_mut() {
-                    op(entry, block);
-                }
-            }
-        }
+) -> Vec<(&'a mut Value, &'a Value)> {
+    match (nesting, value, config) {
+        (NestingMode::Single, value, config) => vec![(value, config)],
+        (NestingMode::List, Value::List(a), Value::List(b)) => a.iter_mut().zip(b).collect(),
+        (NestingMode::Map, Value::Map(a), Value::Map(b)) => a
+            .iter_mut()
+            .filter_map(|(k, v)| Some((v, b.get(k)?)))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -136,10 +96,45 @@ fn walk_block(
 mod tests {
     use std::collections::BTreeMap;
 
-    use terraform_ir::{AttributeSchema, Block, NestedBlock, NestingMode};
-    use terraform_value::{Type, Value};
+    use terraform_ir::{AttributeSchema, Block, Disposition, NestedBlock, NestedType};
+    use terraform_value::Type;
 
     use super::*;
+
+    #[test]
+    fn covers_nested_attributes_not_just_blocks() {
+        let secret = AttributeSchema::new(
+            "secret",
+            Type::String,
+            Disposition::Optional { write_only: true },
+        );
+        let schema = Block {
+            attributes: vec![AttributeSchema {
+                nested_type: Some(NestedType {
+                    nesting: NestingMode::List,
+                    attributes: vec![secret],
+                }),
+                ..AttributeSchema::new("users", Type::Dynamic, Disposition::REQUIRED)
+            }],
+            nested_blocks: Vec::new(),
+        };
+        let users = |v: Value| {
+            let user = Value::Object(BTreeMap::from([("secret".to_string(), v)]));
+            Value::Object(BTreeMap::from([(
+                "users".to_string(),
+                Value::List(vec![user]),
+            )]))
+        };
+        let config = users(Value::String("hunter2".into()));
+        let null = users(Value::Null);
+
+        assert!(declared(schema.fields()));
+        let mut value = null.clone();
+        merge_from_config(&mut value, &config, schema.fields());
+        assert_eq!(value, config, "the handler sees the secret");
+        strip(&mut value, schema.fields());
+        assert_eq!(value, null, "state does not");
+    }
 
     fn obj(pairs: &[(&str, Value)]) -> Value {
         Value::Object(
@@ -160,27 +155,31 @@ mod tests {
     fn block_with_secret() -> Block {
         Block {
             attributes: vec![
-                AttributeSchema {
-                    required: true,
-                    ..AttributeSchema::new("name", Type::String)
-                },
-                AttributeSchema {
-                    optional: true,
-                    write_only: true,
-                    ..AttributeSchema::new("password", Type::String)
-                },
+                AttributeSchema::new("name", Type::String, Disposition::REQUIRED),
+                AttributeSchema::new(
+                    "password",
+                    Type::String,
+                    Disposition::Optional { write_only: true },
+                ),
             ],
             nested_blocks: Vec::new(),
         }
     }
 
     #[test]
-    fn block_has_detects_write_only() {
-        assert!(block_has(&block_with_secret()));
-        assert!(!block_has(&Block {
-            attributes: vec![AttributeSchema::new("name", Type::String)],
-            nested_blocks: Vec::new(),
-        }));
+    fn declared_detects_write_only() {
+        assert!(declared(block_with_secret().fields()));
+        assert!(!declared(
+            Block {
+                attributes: vec![AttributeSchema::new(
+                    "name",
+                    Type::String,
+                    Disposition::REQUIRED
+                )],
+                nested_blocks: Vec::new(),
+            }
+            .fields()
+        ));
     }
 
     #[test]
@@ -189,7 +188,7 @@ mod tests {
             ("name", Value::String("db".into())),
             ("password", Value::String("hunter2".into())),
         ]);
-        strip(&mut v, &block_with_secret());
+        strip(&mut v, block_with_secret().fields());
         assert_eq!(fields(&v)["name"], Value::String("db".into()));
         assert!(fields(&v)["password"].is_null());
     }
@@ -205,7 +204,7 @@ mod tests {
             ("name", Value::String("db".into())),
             ("password", Value::String("hunter2".into())),
         ]);
-        merge_from_config(&mut planned, &config, &block_with_secret());
+        merge_from_config(&mut planned, &config, block_with_secret().fields());
         assert_eq!(
             fields(&planned)["password"],
             Value::String("hunter2".into()),
@@ -216,10 +215,11 @@ mod tests {
     #[test]
     fn strip_recurses_into_nested_block() {
         let block = Block {
-            attributes: vec![AttributeSchema {
-                required: true,
-                ..AttributeSchema::new("name", Type::String)
-            }],
+            attributes: vec![AttributeSchema::new(
+                "name",
+                Type::String,
+                Disposition::REQUIRED,
+            )],
             nested_blocks: vec![NestedBlock {
                 name: "auth".into(),
                 nesting: NestingMode::List,
@@ -238,7 +238,7 @@ mod tests {
                 ])]),
             ),
         ]);
-        strip(&mut v, &block);
+        strip(&mut v, block.fields());
         let Value::List(items) = &fields(&v)["auth"] else {
             panic!("auth should be a list");
         };
