@@ -41,6 +41,7 @@ import {
   fieldCty,
   type FieldName,
   functionSignatureJson,
+  keepSpelling,
   metaAt,
   paramNames,
   parseDraft,
@@ -214,6 +215,9 @@ type Validate<C> = (config: Draft<C>) => Diagnostic[] | void | Promise<Diagnosti
 
 /** Copy into `raw` what parsing added (a `.default(…)` the handler left out). */
 function fillAbsent(raw: unknown, parsed: unknown): unknown {
+  if (Array.isArray(raw) && Array.isArray(parsed)) {
+    return raw.map((v, i) => fillAbsent(v, parsed[i]));
+  }
   const plain = (v: unknown): v is Record<string, unknown> =>
     typeof v === "object" && v !== null && Object.getPrototypeOf(v) === Object.prototype;
   if (!plain(raw) || !plain(parsed)) return raw;
@@ -224,6 +228,11 @@ function fillAbsent(raw: unknown, parsed: unknown): unknown {
   return out;
 }
 
+/** The value at an issue's path. */
+function valueAt(value: unknown, path: PropertyKey[]): unknown {
+  return path.reduce<unknown>((v, step) => (v as Record<PropertyKey, unknown>)?.[step], value);
+}
+
 /**
  * Validate a handler's return value against its schema, surfacing failures.
  *
@@ -232,25 +241,29 @@ function fillAbsent(raw: unknown, parsed: unknown): unknown {
  *
  * Null passes where state holds null by design whatever the type says: write-only
  * attributes, and with `stored` also a computed attribute that has no value (a
- * checkpointed or imported object).
+ * checkpointed or imported object). It has to be an explicit null, and on a refresh
+ * already null in state: a `read` that forgets a field must not erase it.
  */
 function validateOut<S extends z.ZodType>(
   schema: S,
   value: unknown,
   ctx: string,
-  { stored = false, computed = [], writeOnly = [] }: OutputRules = {},
+  { stored = false, current, computed = [], writeOnly = [] }: OutputRules = {},
 ): z.infer<S> {
   const result = schema.safeParse(value);
   if (result.success) return fillAbsent(value, result.data) as z.infer<S>;
   const issues = result.error.issues.filter(({ path }) => {
-    const at = path.reduce<unknown>((v, step) => (v as Record<PropertyKey, unknown>)?.[step], value);
+    const at = valueAt(value, path);
     if (at !== null && at !== undefined) return true;
     const metas = metaAt(schema, path);
     const named = (names: string[]) => names.includes(String(path[0]));
     return !(
       metas.some((m) => m.writeOnly) ||
       named(writeOnly) ||
-      (stored && (metas.some((m) => m.computed) || named(computed)))
+      (stored &&
+        at === null &&
+        (valueAt(current, path) ?? null) === null &&
+        (metas.some((m) => m.computed) || named(computed)))
     );
   });
   if (issues.length === 0 && result.error.issues.length > 0) return value as z.infer<S>;
@@ -260,6 +273,8 @@ function validateOut<S extends z.ZodType>(
 /** Which nulls {@link validateOut} accepts. The arrays are the legacy dispositions. */
 interface OutputRules {
   stored?: boolean;
+  /** The state a refresh started from. */
+  current?: unknown;
   computed?: string[];
   writeOnly?: string[];
 }
@@ -718,20 +733,11 @@ export class Provider {
     const rules: OutputRules = { computed: def.computed, writeOnly: def.writeOnly };
     const stored: OutputRules = { ...rules, stored: true };
     const quotients = transformFields(def.schema);
-    // Terraform compares a result with what it sent byte for byte, so a quotient
-    // field that is only respelled goes back as it came.
-    const keepSpelling = (given: M, result: M): M => {
-      const out = { ...result } as Record<string, unknown>;
-      for (const { name, schema } of quotients) {
-        const was = (given as Record<string, unknown>)[name];
-        if (sameQuotient(schema, was, out[name])) out[name] = was;
-      }
-      return out as M;
-    };
     // The object exists once the handler returns, even if its result is unusable.
     const created = (given: M, result: M, op: string, ctx: ResourceCtx<unknown>): M => {
       if (result) ctx.checkpoint(result);
       return keepSpelling(
+        def.schema,
         given,
         validateOut(def.schema, result, `resource ${typeName} ${op}`, rules),
       );
@@ -744,8 +750,9 @@ export class Provider {
       const refreshed = await def.read(current, ctx);
       if (refreshed === null) return null;
       return keepSpelling(
+        def.schema,
         current,
-        validateOut(def.schema, refreshed, `resource ${typeName} read`, stored),
+        validateOut(def.schema, refreshed, `resource ${typeName} read`, { ...stored, current }),
       );
     });
     const update = ctxAdapt<{ planned: unknown; prior: unknown }, M>(undefined, async (raw, ctx) => {

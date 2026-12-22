@@ -377,7 +377,7 @@ defined function, and a data source.
 
 ```ts
 import { z } from "zod";
-import { isKnown, Provider, type Diagnostic } from "@tofu-sdk/core";
+import { isKnown, Provider, UNKNOWN, type Diagnostic } from "@tofu-sdk/core";
 
 const Policy = z.object({
   effect: z.string(),
@@ -402,7 +402,8 @@ await new Provider()
   .config({
     schema: z.object({ api_token: z.string().optional() }),
     async configure(cfg) {
-      client = new ApiClient(isKnown(cfg.api_token) ? cfg.api_token : process.env.API_TOKEN!);
+      if (cfg.api_token === UNKNOWN) throw new Error("`api_token` is not known yet");
+      client = new ApiClient(cfg.api_token ?? process.env.API_TOKEN!);
     },
   })
   .resource("example_api_token", {

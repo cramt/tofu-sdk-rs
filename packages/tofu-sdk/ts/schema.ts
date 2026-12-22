@@ -414,6 +414,67 @@ export function sameQuotient(schema: z.ZodType, a: unknown, b: unknown): boolean
   return x.success && y.success && JSON.stringify(x.data) === JSON.stringify(y.data);
 }
 
+/**
+ * Give `result` back the spelling of `given` wherever a quotient is only respelled:
+ * Terraform compares a result with what it sent byte for byte.
+ */
+export function keepSpelling<T>(schema: z.ZodType, given: unknown, result: T): T {
+  return respell(schema, given, result) as T;
+}
+
+const QUOTIENTS = ["pipe", "transform", "codec"];
+
+function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
+  if (!isKnown(given) || !isKnown(result)) return result;
+  const { core } = peel(t);
+  const d = zdef(core);
+  if (QUOTIENTS.includes(d.type)) return sameQuotient(t, given, result) ? given : result;
+  // An element belongs to the given one it equals once respelled; in a list that is
+  // normally the one at its index.
+  const element = (inner: z.ZodType, from: unknown[]) => (r: unknown, i: number) => {
+    const candidates = [from[i], ...from].map((g) => respell(inner, g, r));
+    const settled = (v: unknown) => from.some((g) => covers(g, v));
+    return candidates.find(settled) ?? candidates[0];
+  };
+  switch (d.type) {
+    case "object": {
+      if (typeof given !== "object" || typeof result !== "object") return result;
+      const out = { ...(result as Record<string, unknown>) };
+      for (const [k, ft] of Object.entries(d.shape ?? {})) {
+        if (k in out) out[k] = respell(ft, (given as Record<string, unknown>)[k], out[k]);
+      }
+      return out;
+    }
+    case "record":
+      return Object.fromEntries(
+        Object.entries(result as Record<string, unknown>).map(([k, v]) => [
+          k,
+          respell(d.valueType!, (given as Record<string, unknown>)[k], v),
+        ]),
+      );
+    case "array":
+      return Array.isArray(given) && Array.isArray(result)
+        ? result.map(element(d.element!, given))
+        : result;
+    case "set":
+      return given instanceof Set && result instanceof Set
+        ? new Set([...result].map(element(d.valueType!, [...given])))
+        : result;
+    default:
+      return result;
+  }
+}
+
+/** Whether `value` has everything `given` sets (null: the provider fills it in). */
+function covers(given: unknown, value: unknown): boolean {
+  if (given === null || given === undefined) return true;
+  if (typeof given !== "object" || typeof value !== "object" || value === null) {
+    return given === value;
+  }
+  if (given instanceof Set) return JSON.stringify([...given]) === JSON.stringify([...(value as Set<unknown>)]);
+  return Object.entries(given).every(([k, g]) => covers(g, (value as Record<string, unknown>)[k]));
+}
+
 /** The dispositions along an issue's path, for judging a null in a result. */
 export function metaAt(schema: z.ZodType, path: PropertyKey[]): TfMeta[] {
   const metas: TfMeta[] = [];

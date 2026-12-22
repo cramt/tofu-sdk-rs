@@ -30,9 +30,7 @@ use tonic::{Request, Response, Status};
 
 use crate::builder::{BoxFuture, Kind, Provider};
 use crate::ctx::{with_ctx, Ctx, CtxOutputs};
-use crate::plan::{
-    apply_modifications, keep_prior, mark_computed_unknown, plan, unfill_defaults, with_defaults,
-};
+use crate::plan::{apply_modifications, keep_prior, mark_computed_unknown, plan, with_defaults};
 use crate::resource::{Diag, Diagnostics, Severity};
 use crate::state_store::DynStateBackend;
 
@@ -685,8 +683,20 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             )
             .await;
         let mut new_value = match outcome {
-            // Null is how state spells a computed value that does not exist (yet).
-            Ok(Some(v)) => v.unknowns_to_null(),
+            Ok(Some(v)) => {
+                // Null is how state spells a computed value that does not exist (yet),
+                // but a refresh must not make Terraform forget one that does.
+                let unknown = v.first_unknown();
+                let kept = v.clone().unknowns_from(&current);
+                let nulled = v.unknowns_to_null();
+                if let Some(path) = unknown.filter(|_| kept != nulled) {
+                    return Ok(Response::new(Resp {
+                        diagnostics: pb_diagnostics(vec![left_unknown(path)]),
+                        ..Default::default()
+                    }));
+                }
+                nulled
+            }
             Ok(None) => Value::Null, // resource is gone
             Err(diags) => {
                 return Ok(Response::new(Resp {
@@ -695,7 +705,6 @@ impl tfplugin6::provider_server::Provider for ProviderService {
                 }))
             }
         };
-        unfill_defaults(&mut new_value, &current, block.fields());
         // Write-only inputs are never persisted: keep them null in refreshed
         // state even if a handler re-populated them.
         crate::write_only::strip(&mut new_value, block.fields());
@@ -824,7 +833,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             Ok(value) => match value.first_unknown() {
                 None => (value, Vec::new()),
                 Some(path) => {
-                    let known = outs.checkpoint.unwrap_or(Value::Null);
+                    let known = outs.checkpoint.unwrap_or(prior);
                     (value.unknowns_from(&known), vec![left_unknown(path)])
                 }
             },

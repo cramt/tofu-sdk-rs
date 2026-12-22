@@ -307,13 +307,15 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
     if given.is_null() || given.is_unknown() || !has_quotient(shape) {
         return;
     }
-    let same = |given: &Value, new: &Value, shape| {
-        given.first_unknown().is_none()
-            && terraform_codec::canonicalize_through_shape(shape, given)
-                == terraform_codec::canonicalize_through_shape(shape, new)
+    // `given`, if `new` is the same value. What the plan left unknown is `new`'s to say.
+    let respelled = |given: &Value, new: &Value, shape| {
+        let given = given.clone().unknowns_from(new);
+        (terraform_codec::canonicalize_through_shape(shape, &given)
+            == terraform_codec::canonicalize_through_shape(shape, new))
+        .then_some(given)
     };
-    if same(given, new, shape) {
-        *new = given.clone();
+    if let Some(given) = respelled(given, new, shape) {
+        *new = given;
         return;
     }
     if let Some((_, inner)) = wrapper_of(shape) {
@@ -335,8 +337,8 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
         }
         (Def::Set(d), Value::Set(given), Value::Set(new)) => {
             for new in new {
-                if let Some(given) = given.iter().find(|given| same(given, new, d.t)) {
-                    *new = given.clone();
+                if let Some(given) = given.iter().find_map(|g| respelled(g, new, d.t)) {
+                    *new = given;
                 }
             }
         }

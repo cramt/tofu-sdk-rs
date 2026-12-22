@@ -117,7 +117,7 @@ resource!(ForgetfulResource, Forgetful, |m| {
 });
 
 /// A case-insensitive name.
-#[derive(Facet)]
+#[derive(Facet, PartialEq, Eq, Hash)]
 #[facet(opaque, proxy = String)]
 struct Host(String);
 
@@ -236,6 +236,7 @@ impl Resource for FlakyResource {
 struct Evolved {
     name: String,
     #[facet(terraform::default("eu"))]
+    #[facet(terraform::force_new)]
     region: String,
     #[facet(terraform::block)]
     rule: HashSet<Rule>,
@@ -350,6 +351,64 @@ impl Resource for TempResource {
     }
 }
 
+/// Quotients and computed values inside set elements, and an update that forgets.
+#[derive(Facet)]
+#[facet(terraform::resource("contract_rules"))]
+struct Rules {
+    name: String,
+    id: Computed<String>,
+    #[facet(terraform::block)]
+    rule: HashSet<HostRule>,
+}
+
+#[derive(Facet, PartialEq, Eq, Hash)]
+struct HostRule {
+    host: Option<Host>,
+    #[facet(terraform::default("any"))]
+    cidr: String,
+    #[facet(terraform::default("tcp"))]
+    proto: String,
+    id: Computed<String>,
+}
+
+struct RulesResource;
+
+#[async_trait]
+impl Resource for RulesResource {
+    type Model = Rules;
+
+    async fn create(
+        &self,
+        _ctx: &mut ResourceCtx<Rules>,
+        mut m: Rules,
+    ) -> Result<Rules, ResourceError> {
+        m.id = "rules-1".to_string().into();
+        m.rule = std::mem::take(&mut m.rule)
+            .into_iter()
+            .map(|mut r| {
+                r.id = format!("id-{}-{}", r.cidr, r.proto).into();
+                r
+            })
+            .collect();
+        Ok(m)
+    }
+
+    async fn update(
+        &self,
+        _ctx: &mut ResourceCtx<Rules>,
+        mut m: Rules,
+        _prior: Rules,
+    ) -> Result<Rules, ResourceError> {
+        m.id = Computed::Unknown;
+        Ok(m)
+    }
+
+    async fn delete(&self, _ctx: &mut Ctx, m: Rules) -> Result<(), ResourceError> {
+        m.id.get()?;
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let provider = Provider::builder()
@@ -362,6 +421,7 @@ async fn main() {
         .resource_with(ValidatedResource)
         .resource(FlakyResource)
         .resource(EvolvedResource)
+        .resource(RulesResource)
         .resource(SecretResource)
         .ephemeral(EphemeralFromResource(TempResource))
         .build()

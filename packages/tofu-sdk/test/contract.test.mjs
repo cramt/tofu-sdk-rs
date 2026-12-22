@@ -106,6 +106,25 @@ test("a default inside a nested object reaches the planner", () => {
   });
 });
 
+test("results are forgiving about spelling and defaults, not about lost values", () => {
+  inWorkspace(({ apply, run, state }) => {
+    const config = (name) =>
+      `resource "contract_sloppy" "a" {\n  name = "${name}"\n  cfg = { host = "ABC" }\n  rules = [{ host = "h" }]\n}\n`;
+    const r = apply(config("ok"));
+    assert.equal(r.status, 0, r.out);
+    assert.match(state(), /"host": "ABC"/);
+    assert.match(state(), /"port": 80/);
+    assert.equal(run(config("ok"), "plan", "-detailed-exitcode").status, 0);
+  });
+  inWorkspace(({ apply, run, state }) => {
+    const config = `resource "contract_sloppy" "a" {\n  name = "forgets"\n  cfg = { host = "h" }\n}\n`;
+    assert.equal(apply(config).status, 0);
+    const refresh = run(config, "apply", "-refresh-only", "-auto-approve");
+    assert.match(refresh.out, /read produced an invalid value/);
+    assert.match(state(), /"id": "i-1"/, "the id survives a read that drops it");
+  });
+});
+
 test("a required write-only attribute survives an echoing read", () => {
   inWorkspace(({ apply, run, state }) => {
     const config = `resource "contract_secret" "a" {\n  name = "a"\n  password = "hunter2"\n}\n`;

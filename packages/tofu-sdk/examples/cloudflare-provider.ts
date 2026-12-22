@@ -56,7 +56,7 @@
 import Cloudflare from "cloudflare";
 import { z } from "zod";
 
-import { isKnown, Provider, type Diagnostic } from "../ts/index";
+import { isKnown, Provider, UNKNOWN, type Diagnostic } from "../ts/index";
 
 // --- the model -------------------------------------------------------------
 
@@ -146,9 +146,8 @@ new Provider()
     // `api_token` is optional in config; we fall back to CLOUDFLARE_API_TOKEN.
     schema: z.object({ api_token: z.string().optional() }),
     async configure(config) {
-      const apiToken = isKnown(config.api_token)
-        ? config.api_token
-        : process.env.CLOUDFLARE_API_TOKEN;
+      if (config.api_token === UNKNOWN) throw new Error("`api_token` is not known yet");
+      const apiToken = config.api_token ?? process.env.CLOUDFLARE_API_TOKEN;
       if (!apiToken) {
         throw new Error(
           "set `api_token` in the provider block or CLOUDFLARE_API_TOKEN in the env",

@@ -4,7 +4,7 @@
 // computed/forceNew arrays are type-checked against the schema fields. In a real
 // package you would `require("@tofu-sdk/core")`; in-repo we require the build.
 const { z } = require("zod");
-const { Provider, isKnown } = require("../dist/index.js");
+const { Provider, UNKNOWN, isKnown } = require("../dist/index.js");
 
 const ARN_PREFIX = "arn:aws:s3:::";
 
@@ -38,7 +38,9 @@ new Provider()
   .config({
     schema: z.object({ region: z.string().optional() }),
     async configure(config) {
-      region = isKnown(config.region) ? config.region : "us-east-1";
+      // Falling back to the default here would plan against the wrong region.
+      if (config.region === UNKNOWN) throw new Error("`region` is not known yet");
+      region = config.region ?? "us-east-1";
     },
     validate(config) {
       if (config.region === "bad") {

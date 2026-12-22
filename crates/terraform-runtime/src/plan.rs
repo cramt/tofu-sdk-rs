@@ -43,12 +43,16 @@ pub fn plan(prior: &Value, mut proposed: Value, config: &Value, fields: Fields<'
         };
     }
 
+    // State may predate a default. That is no reason to replace an object, nor to
+    // lose track of which set element is which.
+    let known_prior = with_defaults(prior, fields);
     apply_defaults(&mut proposed, config, fields);
+    plan_sets(&mut proposed, config, &known_prior, fields);
     crate::write_only::strip(&mut proposed, fields);
 
     let mut replace = Vec::new();
     if !prior.is_null() {
-        replaced_paths(prior, &proposed, fields, &Path::root(), &mut replace);
+        replaced_paths(&known_prior, &proposed, fields, &Path::root(), &mut replace);
     }
 
     let mut planned = proposed;
@@ -93,14 +97,16 @@ pub fn apply_defaults(value: &mut Value, config: &Value, fields: Fields<'_>) {
             Value::Null => &own,
             config => config,
         };
-        let pairs = match (nesting, nested, config) {
-            (NestingMode::Set, Value::Set(items), Value::Set(config)) => {
-                paired_with_config(items, config, child)
+        if nesting == NestingMode::Set {
+            // Elements have no counterpart to look up; `plan_sets` makes sure they are
+            // the config's own.
+            for element in elements_mut(nested) {
+                *element = with_defaults(element, child);
             }
-            (nesting, nested, config) => aligned_mut(nested, config, nesting),
-        };
-        for (element, config) in pairs {
-            apply_defaults(element, config, child);
+        } else {
+            for (element, config) in aligned_mut(nested, config, nesting) {
+                apply_defaults(element, config, child);
+            }
         }
     }
 }
@@ -113,84 +119,147 @@ pub fn with_defaults(value: &Value, fields: Fields<'_>) -> Value {
     filled
 }
 
-/// Undo what [`with_defaults`] filled into `stored` wherever a refresh returned it
-/// as is. A handler echoing its input says nothing about the remote object, so the
-/// next plan must still show the default being introduced.
-pub fn unfill_defaults(refreshed: &mut Value, stored: &Value, fields: Fields<'_>) {
-    let (Value::Object(object), Value::Object(stored)) = (refreshed, stored) else {
+/// Rebuild every configured set from the config, carrying over what the provider
+/// computed for the prior element with the same settings.
+///
+/// Core already pairs prior and config elements to build the proposal, but it does so
+/// without knowing our defaults, so it can hand an element the computed values of
+/// another one.
+fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields<'_>) {
+    let (Value::Object(object), Value::Object(config)) = (proposed, config) else {
         return;
     };
-    let was = |name: &str| stored.get(name).unwrap_or(&Value::Null);
-    for attr in fields.attributes {
-        if attr.disposition.default_value().is_some()
-            && was(&attr.name).is_null()
-            && object.get(&attr.name) == attr.disposition.default_value()
-        {
-            object.insert(attr.name.clone(), Value::Null);
-        }
-    }
+    let null = Value::Null;
     for (name, nesting, child) in fields.children() {
-        if let Some(nested) = object.get_mut(name) {
-            for (element, stored) in aligned_mut(nested, was(name), nesting) {
-                unfill_defaults(element, stored, child);
+        let prior = match prior {
+            Value::Object(p) => p.get(name).unwrap_or(&null),
+            _ => &null,
+        };
+        let (Some(nested), Some(config)) = (object.get_mut(name), config.get(name)) else {
+            continue;
+        };
+        match (nesting, config) {
+            (NestingMode::Set, Value::Set(items)) => {
+                let items = items.iter().map(|i| with_defaults(i, child)).collect();
+                *nested = Value::Set(items);
+                carry_computed_set(nested, prior, child);
+            }
+            (NestingMode::Set, _) => {}
+            _ => {
+                for (element, config, prior) in aligned3(nested, config, prior, nesting) {
+                    plan_sets(element, config, prior, child);
+                }
             }
         }
     }
 }
 
-/// Pair each proposed set element with the config element Terraform built it from:
-/// the one whose every *set* attribute it carries. (Core pairs prior and config
-/// elements by the same rule, to carry computed values over.)
-fn paired_with_config<'a>(
-    proposed: &'a mut [Value],
-    config: &'a [Value],
-    fields: Fields<'_>,
-) -> Vec<(&'a mut Value, &'a Value)> {
-    let mut rest: Vec<&Value> = config.iter().collect();
-    proposed
-        .iter_mut()
-        .filter_map(|p| {
-            let i = rest.iter().position(|c| carries(p, c, fields))?;
-            Some((p, rest.remove(i)))
-        })
-        .collect()
+/// [`aligned_mut`] with the prior counterpart, null where there is none.
+fn aligned3<'a>(
+    value: &'a mut Value,
+    config: &'a Value,
+    prior: &'a Value,
+    nesting: NestingMode,
+) -> Vec<(&'a mut Value, &'a Value, &'a Value)> {
+    const NULL: &Value = &Value::Null;
+    match (nesting, value, config) {
+        (NestingMode::List, Value::List(v), Value::List(c)) => v
+            .iter_mut()
+            .zip(c)
+            .enumerate()
+            .map(|(i, (v, c))| {
+                (
+                    v,
+                    c,
+                    PathStep::Index(i as i64).descend(prior).unwrap_or(NULL),
+                )
+            })
+            .collect(),
+        (NestingMode::Map, Value::Map(v), Value::Map(c)) => v
+            .iter_mut()
+            .filter_map(|(k, v)| {
+                let prior = PathStep::Key(k.clone()).descend(prior).unwrap_or(NULL);
+                Some((v, c.get(k)?, prior))
+            })
+            .collect(),
+        (NestingMode::Single, value, config) => vec![(value, config, prior)],
+        _ => Vec::new(),
+    }
 }
 
-/// Whether `proposed` has every value `config` sets.
-fn carries(proposed: &Value, config: &Value, fields: Fields<'_>) -> bool {
-    let (Value::Object(p), Value::Object(c)) = (proposed, config) else {
-        return proposed == config;
+/// Give each element of `set` the computed values of the prior element that has all
+/// of its settings.
+fn carry_computed_set(set: &mut Value, prior: &Value, fields: Fields<'_>) {
+    let (Value::Set(items), Value::Set(prior)) = (set, prior) else {
+        return;
+    };
+    let mut rest: Vec<&Value> = prior.iter().collect();
+    for item in items {
+        if let Some(i) = rest.iter().position(|p| carries(p, item, fields)) {
+            carry_computed(item, rest.remove(i), fields);
+        }
+    }
+}
+
+/// Fill the provider-filled attributes `value` leaves unset from `prior`.
+fn carry_computed(value: &mut Value, prior: &Value, fields: Fields<'_>) {
+    let (Value::Object(object), Value::Object(prior)) = (value, prior) else {
+        return;
+    };
+    for attr in fields.attributes {
+        if attr.disposition.is_provider_filled() {
+            let slot = object.entry(attr.name.clone()).or_insert(Value::Null);
+            if slot.is_null() {
+                *slot = prior.get(&attr.name).cloned().unwrap_or(Value::Null);
+            }
+        }
+    }
+    for (name, nesting, child) in fields.children() {
+        if let (Some(value), Some(prior)) = (object.get_mut(name), prior.get(name)) {
+            if nesting == NestingMode::Set {
+                carry_computed_set(value, prior, child);
+            } else {
+                for (value, prior) in aligned_mut(value, prior, nesting) {
+                    carry_computed(value, prior, child);
+                }
+            }
+        }
+    }
+}
+
+/// Whether `prior` has every value `item` sets.
+fn carries(prior: &Value, item: &Value, fields: Fields<'_>) -> bool {
+    let (Value::Object(p), Value::Object(i)) = (prior, item) else {
+        return prior == item;
     };
     let null = Value::Null;
-    let of = |o: &'_ std::collections::BTreeMap<String, Value>, name: &str| {
-        o.get(name).cloned().unwrap_or(Value::Null)
-    };
     let leaves = fields
         .attributes
         .iter()
         .filter(|a| a.nested_type.is_none())
         .all(|a| {
-            let set = c.get(&a.name).unwrap_or(&null);
-            set.is_null() || p.get(&a.name) == Some(set)
+            let set = i.get(&a.name).unwrap_or(&null);
+            // Only a provider-filled attribute may differ by being unset.
+            (set.is_null() && a.disposition.is_provider_filled())
+                || p.get(&a.name).unwrap_or(&null) == set
         });
     leaves
-        && fields
-            .children()
-            .all(|(name, _, child)| match (of(p, name), of(c, name)) {
-                (_, Value::Null) => true,
-                (Value::List(p), Value::List(c)) => {
-                    p.len() == c.len() && p.iter().zip(&c).all(|(p, c)| carries(p, c, child))
+        && fields.children().all(|(name, _, child)| {
+            match (p.get(name).unwrap_or(&null), i.get(name).unwrap_or(&null)) {
+                (Value::List(p), Value::List(i)) => {
+                    p.len() == i.len() && p.iter().zip(i).all(|(p, i)| carries(p, i, child))
                 }
-                (Value::Map(p), Value::Map(c)) => {
-                    p.len() == c.len()
-                        && c.iter()
-                            .all(|(k, c)| p.get(k).is_some_and(|p| carries(p, c, child)))
+                (Value::Map(p), Value::Map(i)) => {
+                    p.len() == i.len()
+                        && i.iter()
+                            .all(|(k, i)| p.get(k).is_some_and(|p| carries(p, i, child)))
                 }
-                (Value::Set(mut p), Value::Set(c)) => {
-                    p.len() == c.len() && paired_with_config(&mut p, &c, child).len() == c.len()
+                (Value::Set(p), Value::Set(i)) => {
+                    p.len() == i.len() && i.iter().all(|i| p.iter().any(|p| carries(p, i, child)))
                 }
-                (p, c) => carries(&p, &c, child),
-            })
+                (p, i) => carries(p, i, child),
+            }
+        })
 }
 
 /// Collect the paths of changed `force_new` attributes. A change inside a
@@ -925,33 +994,74 @@ mod tests {
         ]);
         // Core carries `udp` over for both: it cannot know one line was removed.
         let p = super::plan(&prior, prior.clone(), &config, block.fields());
+        // With another setting it is another element, so it gets its own `id`.
         assert_eq!(
             p.planned,
-            rules(vec![r("80", s("tcp"), s("r1")), r("81", s("udp"), s("r2"))]),
+            rules(vec![
+                r("80", s("tcp"), Value::Unknown),
+                r("81", s("udp"), s("r2"))
+            ]),
         );
     }
 
     #[test]
-    fn a_refresh_that_echoes_a_filled_in_default_keeps_it_unset() {
+    fn a_new_force_new_default_does_not_replace_existing_objects() {
         let block = machine(NestingMode::List);
         let state = |region: Value| {
             obj(&[
                 ("name", s("a")),
                 ("size", s("big")),
                 ("region", region),
-                ("disk", Value::Null),
+                ("disk", Value::List(vec![])),
             ])
         };
-        let stored = state(Value::Null);
-        let filled = with_defaults(&stored, block.fields());
-        assert_eq!(filled, state(s("eu")), "handlers see a complete model");
-        let mut echoed = filled;
-        unfill_defaults(&mut echoed, &stored, block.fields());
-        assert_eq!(echoed, stored);
-        // A refresh that learned something else is believed.
-        let mut found = state(s("us"));
-        unfill_defaults(&mut found, &stored, block.fields());
-        assert_eq!(found, state(s("us")));
+        let old = state(Value::Null);
+        let p = super::plan(&old, old.clone(), &old, block.fields());
+        assert!(p.requires_replace.is_empty());
+        assert_eq!(p.planned, state(s("eu")), "an in-place update records it");
+    }
+
+    #[test]
+    fn set_elements_keep_their_own_computed_values() {
+        let attr = |name: &str, default: &str| {
+            AttributeSchema::new(name, Type::String, Disposition::Default(s(default)))
+        };
+        let block = Block {
+            attributes: Vec::new(),
+            nested_blocks: vec![NestedBlock {
+                name: "rule".into(),
+                nesting: NestingMode::Set,
+                block: Block {
+                    attributes: vec![
+                        attr("cidr", "any"),
+                        attr("proto", "tcp"),
+                        AttributeSchema::new("id", Type::String, Disposition::Computed),
+                    ],
+                    nested_blocks: Vec::new(),
+                },
+                min_items: 0,
+                max_items: 0,
+            }],
+        };
+        let r = |cidr: Value, proto: Value, id: Value| {
+            obj(&[("cidr", cidr), ("proto", proto), ("id", id)])
+        };
+        let rules = |items: Vec<Value>| obj(&[("rule", Value::Set(items))]);
+        let prior = rules(vec![
+            r(s("any"), s("tcp"), s("id-tcp")),
+            r(s("any"), s("icmp"), s("id-icmp")),
+        ]);
+        let config = rules(vec![
+            r(s("any"), Value::Null, Value::Null),
+            r(Value::Null, s("icmp"), Value::Null),
+        ]);
+        // What core proposes: both elements fit the icmp rule, so it takes that one.
+        let proposed = rules(vec![
+            r(s("any"), s("icmp"), s("id-icmp")),
+            r(Value::Null, s("icmp"), Value::Null),
+        ]);
+        let p = super::plan(&prior, proposed, &config, block.fields());
+        assert_eq!(p.planned, prior, "nothing changed, so nothing is planned");
     }
 
     #[test]

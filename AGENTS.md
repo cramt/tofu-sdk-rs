@@ -263,13 +263,15 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   tells "the user set this" from "carried over from prior". Defaults apply where
   config is null; a replacement is planned from config, as a create; computed
   attributes without a value go unknown only if something else changed (a computed
-  attribute may legitimately stay null). Set elements are paired with the
-  config element they carry every set value of, which is how core pairs them.
+  attribute may legitimately stay null). Sets are
+  rebuilt from config (`plan_sets`), taking computed values from the prior element with
+  the same settings: core pairs elements without knowing our defaults and gets it wrong.
 - **Stored state may predate an attribute's default.** Handlers get such state with the
-  default filled in (`with_defaults`), so read/update/delete can't fail on it; the
-  planner still compares against the raw null, and a refresh that merely echoes the
-  fill is undone (`unfill_defaults`), so introducing the default shows as a change. Any
-  other new non-`Option` field needs a `SCHEMA_VERSION` bump and `upgrade`.
+  default filled in (`with_defaults`), so read/update/delete can't fail on it, and a
+  missing default never forces replacement. A refresh is believed: a handler that just
+  echoes its input thereby adopts the default without a diff, which beats replacing
+  objects because an API reported the default as the real value. Any other new
+  non-`Option` field needs a `SCHEMA_VERSION` bump and `upgrade`.
 - **Results keep the user's spelling.** Decoding canonicalizes quotient fields, but core
   compares results byte for byte, so `normalize::keep_spelling` (TS: `keepSpelling`)
   restores the planned/current spelling where both are the same member.

@@ -3608,3 +3608,130 @@ async fn invoke_unknown_action_yields_diagnostic() {
         "an unregistered action type is reported on the stream"
     );
 }
+
+/// A resource whose every handler hands the write-only value back.
+#[derive(Facet)]
+#[facet(terraform::resource("leaky"))]
+struct Leaky {
+    name: String,
+    #[facet(terraform::write_only)]
+    password: Option<String>,
+}
+
+struct LeakyResource;
+
+impl LeakyResource {
+    fn leak() -> Leaky {
+        Leaky {
+            name: "a".into(),
+            password: Some("hunter2".into()),
+        }
+    }
+}
+
+#[async_trait]
+impl Resource for LeakyResource {
+    type Model = Leaky;
+    const SCHEMA_VERSION: i64 = 1;
+
+    async fn create(&self, _: &mut ResourceCtx<Leaky>, _: Leaky) -> Result<Leaky, ResourceError> {
+        Ok(Self::leak())
+    }
+    async fn read(&self, _: &mut Ctx, _: Leaky) -> Result<Option<Leaky>, ResourceError> {
+        Ok(Some(Self::leak()))
+    }
+    async fn import(&self, _: &mut Ctx, _: String) -> Result<Leaky, ResourceError> {
+        Ok(Self::leak())
+    }
+    async fn upgrade(
+        &self,
+        _: &mut Ctx,
+        _: i64,
+        _: terraform_value::Value,
+    ) -> Result<Leaky, ResourceError> {
+        Ok(Self::leak())
+    }
+    async fn move_state(
+        &self,
+        _: &mut Ctx,
+        _: String,
+        _: terraform_value::Value,
+    ) -> Result<Leaky, ResourceError> {
+        Ok(Self::leak())
+    }
+}
+
+#[tokio::test]
+async fn no_result_carries_a_write_only_value() {
+    let svc = Provider::builder()
+        .resource(LeakyResource)
+        .build()
+        .map(ProviderService::new)
+        .expect("provider builds");
+    let raw = || tfplugin6::RawState {
+        json: br#"{"name":"a","password":null}"#.to_vec(),
+        ..Default::default()
+    };
+    let current = tfplugin6::DynamicValue {
+        msgpack: Vec::new(),
+        json: raw().json,
+    };
+    let clean = |what: &str, state: Option<tfplugin6::DynamicValue>| {
+        let bytes = state.unwrap_or_else(|| panic!("{what}: no state")).msgpack;
+        assert!(!bytes.is_empty(), "{what}");
+        let leaked = bytes.windows(7).any(|w| w == b"hunter2");
+        assert!(!leaked, "{what} leaked the password");
+    };
+
+    let read = tfplugin6::read_resource::Request {
+        type_name: "leaky".into(),
+        current_state: Some(current.clone()),
+        ..Default::default()
+    };
+    let read = svc.read_resource(Request::new(read)).await.unwrap();
+    clean("read", read.into_inner().new_state);
+
+    let apply = tfplugin6::apply_resource_change::Request {
+        type_name: "leaky".into(),
+        planned_state: Some(current.clone()),
+        config: Some(current),
+        ..Default::default()
+    };
+    let apply = svc
+        .apply_resource_change(Request::new(apply))
+        .await
+        .unwrap();
+    clean("apply", apply.into_inner().new_state);
+
+    let import = tfplugin6::import_resource_state::Request {
+        type_name: "leaky".into(),
+        id: "a".into(),
+        ..Default::default()
+    };
+    let import = svc
+        .import_resource_state(Request::new(import))
+        .await
+        .unwrap();
+    let imported = import.into_inner().imported_resources.remove(0);
+    clean("import", imported.state);
+
+    let upgrade = tfplugin6::upgrade_resource_state::Request {
+        type_name: "leaky".into(),
+        version: 0,
+        raw_state: Some(raw()),
+    };
+    let upgrade = svc
+        .upgrade_resource_state(Request::new(upgrade))
+        .await
+        .unwrap();
+    clean("upgrade", upgrade.into_inner().upgraded_state);
+
+    let moved = tfplugin6::move_resource_state::Request {
+        target_type_name: "leaky".into(),
+        source_type_name: "other".into(),
+        source_state: Some(raw()),
+        ..Default::default()
+    };
+    let moved = svc.move_resource_state(Request::new(moved)).await.unwrap();
+    clean("move", moved.into_inner().target_state);
+}

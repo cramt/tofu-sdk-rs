@@ -240,6 +240,21 @@ impl Value {
                     })
                     .collect(),
             ),
+            (Value::Map(m), Value::Map(o)) => Value::Map(
+                m.into_iter()
+                    .map(|(k, v)| {
+                        let v = v.unknowns_from(o.get(&k).unwrap_or(&Value::Null));
+                        (k, v)
+                    })
+                    .collect(),
+            ),
+            (Value::List(items), Value::List(o)) => Value::List(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| v.unknowns_from(o.get(i).unwrap_or(&Value::Null)))
+                    .collect(),
+            ),
             (value, _) => value.unknowns_to_null(),
         }
     }

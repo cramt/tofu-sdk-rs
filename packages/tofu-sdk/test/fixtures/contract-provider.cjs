@@ -80,6 +80,29 @@ new Provider()
       return planned;
     },
   })
+  // Respells a nested quotient, drops an element's default, and forgets on refresh.
+  .resource("contract_sloppy", {
+    schema: z.object({
+      name: z.string(),
+      id: z.string().meta({ computed: true }),
+      cfg: z.object({ host: z.string().transform((s) => s.toLowerCase()) }),
+      rules: z.array(z.object({ host: z.string(), port: z.number().default(80) })).optional(),
+    }),
+    async create(planned) {
+      return {
+        ...planned,
+        id: "i-1",
+        cfg: { host: planned.cfg.host.toLowerCase() },
+        rules: planned.rules?.map((r) => ({ host: r.host })),
+      };
+    },
+    async read({ id, ...rest }) {
+      return rest.name === "forgets" ? rest : { ...rest, id };
+    },
+    async delete(prior) {
+      if (!prior.id) throw new Error("no id to delete");
+    },
+  })
   .resource("contract_secret", {
     schema: z.object({ name: z.string(), password: z.string().meta({ writeOnly: true }) }),
     async create(planned) {
