@@ -429,17 +429,14 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
   const { core } = peel(t);
   const d = zdef(core);
   if (QUOTIENTS.includes(d.type)) return sameQuotient(t, given, result) ? given : result;
-  // Respelling never changes what a value means, so an element can take its spelling from
-  // the most similar one given, the one at its own index if there are several.
-  const element = (inner: z.ZodType, from: unknown[]) => (r: unknown, i: number) => {
-    let closest = { value: r, distance: Infinity };
-    for (const g of i in from ? [from[i], ...from] : from) {
-      const value = respell(inner, g, r);
-      const distance = differences(g, value);
-      if (distance < closest.distance) closest = { value, distance };
-    }
-    return closest.value;
-  };
+  // Respelling never changes what a value means, so there is no need to know which element
+  // is which: take what fits from all of them, the most similar one last so that it
+  // decides, or among equals the one at the same index.
+  const element = (inner: z.ZodType, from: unknown[]) => (r: unknown, i: number) =>
+    (i in from ? [from[i], ...from] : from)
+      .map((g) => ({ g, distance: differences(g, respell(inner, g, r)) }))
+      .sort((a, b) => a.distance - b.distance)
+      .reduceRight((value, { g }) => respell(inner, g, value), r);
   switch (d.type) {
     case "object": {
       if (typeof given !== "object" || typeof result !== "object") return result;

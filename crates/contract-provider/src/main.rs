@@ -483,7 +483,11 @@ impl Resource for RulesResource {
         }
         if m.name == "drifts" {
             m.map_rules(|r| HostRule {
-                id: "changed".to_string().into(),
+                // Only `ABC` changes, which leaves it closer to the other one.
+                id: match &r.host {
+                    Some(Host(host)) if host == "abc" => "id-any-udp".to_string().into(),
+                    _ => r.id,
+                },
                 ..r
             });
         }

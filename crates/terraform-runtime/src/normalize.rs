@@ -341,15 +341,25 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
             }
         }
         (Def::Set(d), Value::Set(given), Value::Set(new)) => {
-            // Respelling never changes what a value means, so there is no need to be sure
-            // which element is which: the most similar one is the best guess. A refresh
-            // may well have changed something else about it.
+            // Respelling never changes what a value means, so there is no need to know which
+            // element is which (a refresh may have changed anything about it): take what
+            // fits from all of them, the most similar one last so that it decides.
             let canonical = |v: &Value| terraform_codec::canonicalize_through_shape(d.t, v);
-            let candidates: Vec<_> = given.iter().map(|g| (canonical(g), g)).collect();
+            let given: Vec<_> = given.iter().map(|g| (canonical(g), g)).collect();
             for new in new {
                 let own = canonical(new);
-                let closest = candidates.iter().min_by_key(|(g, _)| differences(g, &own));
-                if let Some((_, given)) = closest {
+                let mut ranked: Vec<_> = given
+                    .iter()
+                    .map(|(canonical, g)| (differences(canonical, &own), *g))
+                    .collect();
+                ranked.sort_by_key(|(differences, _)| *differences);
+                if ranked
+                    .first()
+                    .is_some_and(|(differences, _)| *differences == 0)
+                {
+                    ranked.truncate(1);
+                }
+                for (_, given) in ranked.into_iter().rev() {
                     keep_spelling(d.t, given, new);
                 }
             }
@@ -393,7 +403,7 @@ mod tests {
     // canonicalizer below and the codec see one source of truth. (The codec-driven
     // path now works too — see `terraform-codec`'s proxy round-trip tests; here we
     // exercise the conversions directly.)
-    #[derive(facet::Facet)]
+    #[derive(facet::Facet, PartialEq, Eq, Hash)]
     #[facet(opaque, proxy = String)]
     struct CiId(String);
 
@@ -413,6 +423,34 @@ mod tests {
         type Error = Infallible;
         fn try_from(id: &CiId) -> Result<Self, Self::Error> {
             Ok(id.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_set_element_keeps_its_spelling_when_it_grows_closer_to_another() {
+        #[derive(facet::Facet, PartialEq, Eq, Hash)]
+        struct Node {
+            name: CiId,
+            status: terraform_value::Computed<String>,
+            health: terraform_value::Computed<String>,
+        }
+        let nodes = |nodes: [[&str; 3]; 2]| {
+            let node = |[name, status, health]: [&str; 3]| {
+                let s = |v: &str| Value::String(v.into());
+                Value::Object(BTreeMap::from([
+                    ("name".to_string(), s(name)),
+                    ("status".to_string(), s(status)),
+                    ("health".to_string(), s(health)),
+                ]))
+            };
+            Value::Set(nodes.map(node).to_vec())
+        };
+        let shape = <std::collections::HashSet<Node> as facet::Facet>::SHAPE;
+        for health in ["none", "ok"] {
+            let given = nodes([["ABC", "up", "ok"], ["XYZ", "starting", health]]);
+            let mut new = nodes([["abc", "up", "ok"], ["xyz", "up", "ok"]]);
+            keep_spelling(shape, &given, &mut new);
+            assert_eq!(new, nodes([["ABC", "up", "ok"], ["XYZ", "up", "ok"]]));
         }
     }
 

@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -226,6 +226,30 @@ test("a call that starts after the interrupt knows about it", () => {
     const config = `resource "contract_blocking" "a" {\n  log = "${log}"\n}\nresource "contract_slow" "a" {\n  log = "${dir}/slow"\n}\n`;
     const r = interrupt(config, log, "apply", "-auto-approve");
     assert.match(r.out, /create interrupted/);
+  });
+});
+
+test("an interrupt is not the business of calls that are over", () => {
+  inWorkspace(({ dir, interrupt }) => {
+    const log = join(dir, "log");
+    const r = interrupt(
+      `resource "contract_listener" "a" {\n  log = "${dir}/done"\n}\nresource "contract_slow" "a" {\n  log = "${log}"\n  depends_on = [contract_listener.a]\n}\n`,
+      log,
+      "apply",
+      "-auto-approve",
+    );
+    assert.match(r.out, /create interrupted/);
+    assert.ok(!existsSync(join(dir, "done")), "a finished call was aborted");
+  });
+});
+
+test("filling in unset values does not cost an element its spelling", () => {
+  inWorkspace(({ apply, run }) => {
+    const config = `resource "contract_fills_in" "a" {\n  rule = [{ host = "ABC", proto = "tcp", cidr = "any" }, { host = "XYZ" }]\n}\n`;
+    const r = apply(config);
+    assert.equal(r.status, 0, r.out);
+    const plan = run(config, "plan", "-detailed-exitcode");
+    assert.equal(plan.status, 0, plan.out);
   });
 });
 

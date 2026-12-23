@@ -121,10 +121,10 @@ new Provider()
       const rule = planned.rule.map((r, i) => ({ ...r, host: r.host?.toLowerCase(), id: `${i}` }));
       return { rule: rule.reverse() };
     },
-    // The computed value changes with every refresh.
+    // Computed values change with every refresh, until all elements look alike.
     async read({ rule }) {
       return {
-        rule: rule.map((r) => ({ ...r, host: r.host?.toLowerCase(), id: `${r.id}+` })).reverse(),
+        rule: rule.map((r) => ({ ...r, host: r.host?.toLowerCase(), id: "same" })).reverse(),
       };
     },
   })
@@ -177,6 +177,37 @@ new Provider()
     }),
     async read({ host }) {
       return { host: host.toLowerCase(), ip: "10.0.0.1" };
+    },
+  })
+  // An API that fills in what the config leaves unset.
+  .resource("contract_fills_in", {
+    schema: z.object({
+      rule: z
+        .array(
+          z.object({
+            host: z.string().transform((s) => s.toLowerCase()).meta({ forceNew: true }),
+            proto: z.string().optional().meta({ computed: true }),
+            cidr: z.string().optional().meta({ computed: true }),
+          }),
+        )
+        .meta({ set: true }),
+    }),
+    async create({ rule }) {
+      return {
+        rule: rule.map((r) => ({
+          host: r.host.toLowerCase(),
+          proto: r.proto ?? "tcp",
+          cidr: r.cidr ?? "any",
+        })),
+      };
+    },
+  })
+  // Leaves a listener behind that must not fire once it is done.
+  .resource("contract_listener", {
+    schema: z.object({ log: z.string() }),
+    async create(planned, ctx) {
+      ctx.signal.addEventListener("abort", () => appendFileSync(planned.log, "stale\n"));
+      return planned;
     },
   })
   // Blocks JS until the interrupt is long since sent, with another call waiting.

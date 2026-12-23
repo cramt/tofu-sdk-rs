@@ -177,7 +177,7 @@ fn unique_socket_path() -> PathBuf {
 /// Terraform manages the plugin's lifecycle: when it is done it calls the
 /// [`Controller`]. SIGTERM works as well. SIGINT is caught and ignored: a Ctrl-C in the terminal reaches the whole
 /// process group, and the host still needs us to answer `StopProvider`, finish what is
-/// in flight and close ephemerals. We deliberately do **not** watch stdin for EOF — in
+/// in flight. We deliberately do **not** watch stdin for EOF — in
 /// non-interactive contexts (CI, `tofu providers schema`) the plugin inherits an
 /// already-closed stdin, which would make it shut down before the host can even
 /// connect.

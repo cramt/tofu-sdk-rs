@@ -400,7 +400,8 @@ export interface Ephemeral<S extends z.ZodObject<z.ZodRawShape>> extends Disposi
   open(config: z.infer<S>): Promise<EphemeralOpen<S>>;
   /** Renew a lease before its `renewAt`. Receives the stashed handle. */
   renew?(handle: string): Promise<EphemeralRenew | void>;
-  /** Tear the resource down. Receives the stashed handle. */
+  /** Tear the resource down. Receives the stashed handle. Not called if the user
+   * interrupts the run while the resource is open, so give leases an expiry. */
   close?(handle: string): Promise<void>;
   /** Validate the configuration, returning diagnostics (or nothing). */
   validate?: Validate<z.infer<S>>;
@@ -575,7 +576,7 @@ interface DrainableCtx extends ResourceCtx<unknown> {
   drain(): { warnings: Diagnostic[]; progress: string[] };
 }
 
-/** Aborts every `ctx.signal`, also of calls that only start after `StopProvider`. */
+/** Aborts the `ctx.signal` of every call, also of those that start after `StopProvider`. */
 const stopping = new AbortController();
 
 /** Build a [`HandlerCtx`] from the addon's incoming ctx data, collecting the
@@ -628,12 +629,19 @@ function ctxAdapt<V, R>(
     const env = JSON.parse(input) as { value: unknown; ctx: CtxIn };
     const value = (reviveSchema ? reviveSets<V>(reviveSchema, env.value) : (env.value as V)) as V;
     if (env.ctx.cancelled) stopping.abort();
-    const ctx = makeCtx(env.ctx, stopping);
+    // A signal of its own: once the call is over, a later interrupt is not its business.
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (stopping.signal.aborted) abort();
+    stopping.signal.addEventListener("abort", abort);
+    const ctx = makeCtx(env.ctx, controller);
     let outcome: { value: unknown } | { error: string };
     try {
       outcome = { value: (await fn(value, ctx)) ?? null };
     } catch (e) {
       outcome = { error: messageOf(e) };
+    } finally {
+      stopping.signal.removeEventListener("abort", abort);
     }
     return JSON.stringify({ ...outcome, ctx: ctx.drain() }, setReplacer);
   };
