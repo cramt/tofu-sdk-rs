@@ -429,12 +429,16 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
   const { core } = peel(t);
   const d = zdef(core);
   if (QUOTIENTS.includes(d.type)) return sameQuotient(t, given, result) ? given : result;
-  // An element belongs to the given one it equals once respelled; in a list that is
-  // normally the one at its index.
+  // Respelling never changes what a value means, so an element can take its spelling from
+  // the most similar one given, the one at its own index if there are several.
   const element = (inner: z.ZodType, from: unknown[]) => (r: unknown, i: number) => {
-    const candidates = [from[i], ...from].map((g) => respell(inner, g, r));
-    const settled = (v: unknown) => from.some((g) => covers(inner, g, v));
-    return candidates.find(settled) ?? candidates[0];
+    let closest = { value: r, distance: Infinity };
+    for (const g of i in from ? [from[i], ...from] : from) {
+      const value = respell(inner, g, r);
+      const distance = differences(g, value);
+      if (distance < closest.distance) closest = { value, distance };
+    }
+    return closest.value;
   };
   switch (d.type) {
     case "object": {
@@ -465,27 +469,15 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
   }
 }
 
-/** Whether `value` is `given`, but for the computed values `given` leaves open. */
-function covers(t: z.ZodType, given: unknown, value: unknown): boolean {
-  const { core, meta } = peel(t);
-  if (!isKnown(given)) return meta.computed === true || !isKnown(value);
-  if (!isKnown(value)) return false;
-  const d = zdef(core);
-  if (d.type === "object") {
-    return Object.entries(d.shape ?? {}).every(([k, ft]) =>
-      covers(
-        ft,
-        (given as Record<string, unknown>)[k],
-        (value as Record<string, unknown>)[k],
-      ),
-    );
+/** How many values differ between `a` and `b`. */
+function differences(a: unknown, b: unknown): number {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Set);
+  if (isObject(a) && isObject(b)) {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    return [...keys].reduce((sum, k) => sum + differences(a[k], b[k]), 0);
   }
-  if (Array.isArray(given) && Array.isArray(value)) {
-    return (
-      given.length === value.length && given.every((g, i) => covers(d.element!, g, value[i]))
-    );
-  }
-  return toWireJson(given) === toWireJson(value);
+  return toWireJson(a ?? null) === toWireJson(b ?? null) ? 0 : 1;
 }
 
 /** The dispositions along an issue's path, for judging a null in a result. */

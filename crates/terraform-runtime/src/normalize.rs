@@ -341,17 +341,16 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
             }
         }
         (Def::Set(d), Value::Set(given), Value::Set(new)) => {
-            // An element is the given one it equals once respelled, going by what both
-            // of them know.
+            // Respelling never changes what a value means, so there is no need to be sure
+            // which element is which: the most similar one is the best guess. A refresh
+            // may well have changed something else about it.
+            let canonical = |v: &Value| terraform_codec::canonicalize_through_shape(d.t, v);
+            let candidates: Vec<_> = given.iter().map(|g| (canonical(g), g)).collect();
             for new in new {
-                let same = given.iter().find_map(|g| {
-                    let mut candidate = new.clone();
-                    keep_spelling(d.t, g, &mut candidate);
-                    (g.clone().unknowns_from(&candidate) == candidate.clone().unknowns_from(g))
-                        .then_some(candidate)
-                });
-                if let Some(same) = same {
-                    *new = same;
+                let own = canonical(new);
+                let closest = candidates.iter().min_by_key(|(g, _)| differences(g, &own));
+                if let Some((_, given)) = closest {
+                    keep_spelling(d.t, given, new);
                 }
             }
         }
@@ -367,6 +366,19 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
             }
         }
         _ => {}
+    }
+}
+
+/// How many values differ between `a` and `b`. An unknown agrees with anything.
+fn differences(a: &Value, b: &Value) -> usize {
+    match (a, b) {
+        (Value::Unknown, _) | (_, Value::Unknown) => 0,
+        (Value::Object(a), Value::Object(b)) | (Value::Map(a), Value::Map(b)) => {
+            let added = b.keys().filter(|k| !a.contains_key(*k)).count();
+            let within = |(k, a): (&String, &Value)| b.get(k).map_or(1, |b| differences(a, b));
+            added + a.iter().map(within).sum::<usize>()
+        }
+        (a, b) => usize::from(a != b),
     }
 }
 

@@ -347,6 +347,7 @@ impl Resource for TempResource {
         if ctx.private() != b"etag-1" {
             return Err("private state was lost".into());
         }
+        ctx.set_private(b"not a handle".to_vec());
         Self::log(&m, &format!("delete {}", m.id.get()?));
         Ok(())
     }
@@ -439,6 +440,7 @@ struct Rules {
 
 #[derive(Facet, PartialEq, Eq, Hash)]
 struct HostRule {
+    #[facet(terraform::force_new)]
     host: Option<Host>,
     #[facet(terraform::default("any"))]
     cidr: String,
@@ -476,6 +478,12 @@ impl Resource for RulesResource {
         if m.name == "forgets" {
             m.map_rules(|r| HostRule {
                 id: Computed::Unknown,
+                ..r
+            });
+        }
+        if m.name == "drifts" {
+            m.map_rules(|r| HostRule {
+                id: "changed".to_string().into(),
                 ..r
             });
         }

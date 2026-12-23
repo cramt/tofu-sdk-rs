@@ -521,7 +521,7 @@ async fn call_with_draft(
 static CALLS: LazyLock<Mutex<Calls>> = LazyLock::new(Mutex::default);
 type Calls = HashMap<u32, (Ctx, Option<Type>)>;
 
-/// Tells JS that the call with this id was cancelled.
+/// Tells JS that `StopProvider` arrived.
 static ON_CANCEL: OnceLock<Handler> = OnceLock::new();
 
 /// An entry in [`CALLS`], removed when the call is over.
@@ -565,7 +565,7 @@ pub fn set_private(id: u32, private: String) {
     }
 }
 
-/// Register the callback that aborts a call's `ctx.signal`.
+/// Register the callback that aborts every `ctx.signal`.
 #[napi]
 pub fn on_cancel(
     callback: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
@@ -616,7 +616,7 @@ async fn call_with_ctx(
         Some(res) => res?,
         None => {
             if let Some(on_cancel) = ON_CANCEL.get() {
-                let _ = on_cancel.call_async(Ok(call.0.to_string())).await;
+                let _ = on_cancel.call_async(Ok(String::new())).await;
             }
             running.await?
         }

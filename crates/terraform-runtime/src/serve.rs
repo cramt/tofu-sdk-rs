@@ -119,8 +119,9 @@ async fn run_server(
     tls: Option<Arc<ServerConfig>>,
 ) -> Result<(), ServeError> {
     // tonic's 4 MiB default is smaller than one state chunk, let alone a big resource.
-    let service = ProviderServer::new(ProviderService::new(provider))
-        .max_decoding_message_size(MAX_MESSAGE_SIZE);
+    let service = ProviderService::new(provider);
+    let cancel = service.cancellation();
+    let service = ProviderServer::new(service).max_decoding_message_size(MAX_MESSAGE_SIZE);
     let shutdown = CancellationToken::new();
     let router = Server::builder()
         .add_service(service)
@@ -139,14 +140,14 @@ async fn run_server(
                 }
             });
             router
-                .serve_with_incoming_shutdown(incoming, shutdown_signal(shutdown))
+                .serve_with_incoming_shutdown(incoming, shutdown_signal(shutdown, cancel))
                 .await?;
         }
         None => {
             router
                 .serve_with_incoming_shutdown(
                     UnixListenerStream::new(listener),
-                    shutdown_signal(shutdown),
+                    shutdown_signal(shutdown, cancel),
                 )
                 .await?;
         }
@@ -180,7 +181,7 @@ fn unique_socket_path() -> PathBuf {
 /// non-interactive contexts (CI, `tofu providers schema`) the plugin inherits an
 /// already-closed stdin, which would make it shut down before the host can even
 /// connect.
-async fn shutdown_signal(requested: CancellationToken) {
+async fn shutdown_signal(requested: CancellationToken, cancel: CancellationToken) {
     let ignore_ctrl_c = async {
         while tokio::signal::ctrl_c().await.is_ok() {}
         std::future::pending::<()>().await
@@ -201,7 +202,8 @@ async fn shutdown_signal(requested: CancellationToken) {
 
     tokio::select! {
         _ = ignore_ctrl_c => {}
-        _ = terminate => {}
+        // The server refuses `StopProvider` from here on, but waits for running handlers.
+        _ = terminate => cancel.cancel(),
         _ = requested.cancelled() => {}
     }
 }

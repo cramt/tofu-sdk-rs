@@ -575,8 +575,8 @@ interface DrainableCtx extends ResourceCtx<unknown> {
   drain(): { warnings: Diagnostic[]; progress: string[] };
 }
 
-/** What aborts each running call's `ctx.signal`. */
-const running = new Map<number, AbortController>();
+/** Aborts every `ctx.signal`, also of calls that only start after `StopProvider`. */
+const stopping = new AbortController();
 
 /** Build a [`HandlerCtx`] from the addon's incoming ctx data, collecting the
  * handler's warnings and progress to thread back out. */
@@ -627,17 +627,13 @@ function ctxAdapt<V, R>(
     if (err) throw err;
     const env = JSON.parse(input) as { value: unknown; ctx: CtxIn };
     const value = (reviveSchema ? reviveSets<V>(reviveSchema, env.value) : (env.value as V)) as V;
-    const controller = new AbortController();
-    if (env.ctx.cancelled) controller.abort();
-    running.set(env.ctx.call, controller);
-    const ctx = makeCtx(env.ctx, controller);
+    if (env.ctx.cancelled) stopping.abort();
+    const ctx = makeCtx(env.ctx, stopping);
     let outcome: { value: unknown } | { error: string };
     try {
       outcome = { value: (await fn(value, ctx)) ?? null };
     } catch (e) {
       outcome = { error: messageOf(e) };
-    } finally {
-      running.delete(env.ctx.call);
     }
     return JSON.stringify({ ...outcome, ctx: ctx.drain() }, setReplacer);
   };
@@ -970,9 +966,11 @@ export class Provider {
       } catch (e) {
         // Terraform only closes what it saw open.
         if (def.close && opened.private !== undefined) {
-          await def.close(opened.private).catch((c: unknown) => {
+          try {
+            await def.close(opened.private);
+          } catch (c) {
             throw new Error(`${messageOf(e)}\nclosing it failed as well: ${messageOf(c)}`);
-          });
+          }
         }
         throw e;
       }
@@ -1129,8 +1127,8 @@ export class Provider {
    * the host shuts the provider down, so `await` it to stay running.
    */
   serve(): Promise<void> {
-    native.onCancel(async (_err, call) => {
-      running.get(Number(call))?.abort();
+    native.onCancel(async () => {
+      stopping.abort();
       return "null";
     });
     // The addon handles both. But it chains to the handlers it finds, and Node's own

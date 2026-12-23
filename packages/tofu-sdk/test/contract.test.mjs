@@ -44,6 +44,7 @@ function inWorkspace(body) {
         cwd: dir,
         env: { ...process.env, TF_CLI_CONFIG_FILE: join(dir, "tofurc") },
         encoding: "utf8",
+        timeout: 60_000,
       });
       return { status: r.status, out: r.stdout + r.stderr };
     };
@@ -216,6 +217,37 @@ test("a create that times out or is interrupted keeps its object", () => {
     assert.match(r.out, /create interrupted/);
     assert.equal(readFileSync(log, "utf8"), "create\ncancelled\n");
     kept(state());
+  });
+});
+
+test("a call that starts after the interrupt knows about it", () => {
+  inWorkspace(({ dir, interrupt }) => {
+    const log = join(dir, "log");
+    const config = `resource "contract_blocking" "a" {\n  log = "${log}"\n}\nresource "contract_slow" "a" {\n  log = "${dir}/slow"\n}\n`;
+    const r = interrupt(config, log, "apply", "-auto-approve");
+    assert.match(r.out, /create interrupted/);
+  });
+});
+
+test("the provider exits when asked", () => {
+  inWorkspace(({ apply }) => {
+    process.env.TF_LOG = "debug";
+    try {
+      const r = apply(`resource "contract_defaults" "a" {}\n`);
+      assert.equal(r.status, 0, r.out);
+      assert.doesNotMatch(r.out, /failed to exit gracefully/);
+    } finally {
+      delete process.env.TF_LOG;
+    }
+  });
+});
+
+test("a data source echoes the config's spelling", () => {
+  inWorkspace(({ apply }) => {
+    const r = apply(
+      `data "contract_host" "a" {\n  host = "ABC"\n}\noutput "o" {\n  value = "\${data.contract_host.a.host}/\${data.contract_host.a.ip}"\n}\n`,
+    );
+    assert.match(r.out, /ABC\/10\.0\.0\.1/);
   });
 });
 

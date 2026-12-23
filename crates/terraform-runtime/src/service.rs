@@ -78,6 +78,11 @@ pub struct ProviderService {
 }
 
 impl ProviderService {
+    /// What `StopProvider` trips.
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     /// Wrap a built provider.
     pub fn new(provider: Provider) -> Self {
         Self {

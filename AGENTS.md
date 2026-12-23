@@ -278,7 +278,10 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   non-`Option` field needs a `SCHEMA_VERSION` bump and `upgrade`.
 - **Results keep the user's spelling.** Decoding canonicalizes quotient fields, but core
   compares results byte for byte, so `normalize::keep_spelling` (TS: `keepSpelling`)
-  restores the planned/current spelling where both are the same member.
+  restores the planned/current spelling where both are the same member. A set
+  element takes its spelling from the most similar given one, not only from an equal one:
+  a refresh may have changed a computed value, and losing the spelling then can force a
+  replacement.
 - **Diagnostics are not redacted**, so no error may quote an attribute's value.
 - **Private state: plan requests carry it in `prior_private`**; `planned_private` is
   what we return and what apply receives. Errors return it too, or core drops it.
@@ -438,7 +441,7 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
 - **Do not watch stdin for shutdown** — non-interactive launches inherit a
   closed stdin and would exit before the host connects. The host asks for shutdown
   through go-plugin's `GRPCController` (`serve.rs`); a plugin that ignores it costs two
-  seconds per launch, several launches per run. SIGTERM works too.
+  seconds per launch, several launches per run. SIGTERM works too, and cancels handlers.
 - **SIGINT must be ignored, not obeyed.** Ctrl-C reaches the whole process group; the
   host then still sends `StopProvider`, awaits in-flight work and closes ephemerals. In
   Node, `serve()` also has to replace the default signal handlers (they re-raise, and

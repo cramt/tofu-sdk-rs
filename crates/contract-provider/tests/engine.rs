@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,20 @@ impl Workspace {
     /// in the middle of something. A terminal sends that to the whole process group,
     /// the provider included.
     fn interrupt(&self, body: &str, args: &[&str], log: &Path) -> (i32, String) {
+        self.during(body, args, log, |engine| {
+            let interrupt = format!("kill -INT -- -{engine}");
+            Command::new("sh").args(["-c", &interrupt]).status()
+        })
+    }
+
+    /// Run the engine, and `act` on its process id once `log` exists.
+    fn during(
+        &self,
+        body: &str,
+        args: &[&str],
+        log: &Path,
+        act: impl Fn(u32) -> std::io::Result<ExitStatus>,
+    ) -> (i32, String) {
         let child = self
             .command(body, args)
             .process_group(0)
@@ -81,9 +95,7 @@ impl Workspace {
             assert!(started.elapsed() < Duration::from_secs(60), "never started");
             std::thread::sleep(Duration::from_millis(50));
         }
-        let interrupt = format!("kill -INT -- -{}", child.id());
-        let sent = Command::new("sh").args(["-c", &interrupt]).status();
-        assert!(sent.unwrap().success());
+        assert!(act(child.id()).unwrap().success());
         finished(child.wait_with_output().unwrap())
     }
 
@@ -455,6 +467,39 @@ fn an_interrupted_create_keeps_its_object(engine: &'static str) {
     assert!(w.state().contains("slow-1"), "orphaned: {}", w.state());
 }
 
+fn a_terminated_create_keeps_its_object(engine: &'static str) {
+    let w = Workspace::new(engine);
+    let log = w.0.join("log");
+    let cfg = format!("resource \"contract_slow\" \"a\" {{\n log = {log:?}\n}}\n");
+    // Only the provider, or the engine's `StopProvider` may win the race.
+    let plugins = w.0.join("plugins");
+    w.during(&cfg, &["apply", "-auto-approve"], &log, |_| {
+        Command::new("pkill")
+            .args(["-TERM", "-f"])
+            .arg(&plugins)
+            .status()
+    });
+    assert_eq!(fs::read_to_string(log).unwrap(), "create\ncancelled\n");
+    assert!(w.state().contains("slow-1"), "orphaned: {}", w.state());
+}
+
+fn the_provider_exits_when_asked(engine: &'static str) {
+    let w = Workspace::new(engine);
+    let cfg = "resource \"contract_nullable\" \"a\" {\n name = \"a\"\n}\n";
+    let out = w.command(cfg, &["plan"]).env("TF_LOG", "debug").output();
+    let (code, out) = finished(out.unwrap());
+    assert_eq!(code, 0, "{out}");
+    // Otherwise it waits two seconds and kills it.
+    assert!(!out.contains("failed to exit gracefully"), "{out}");
+}
+
+fn a_changed_computed_value_in_a_set_does_not_lose_the_spelling(engine: &'static str) {
+    let w = Workspace::new(engine);
+    let cfg = "resource \"contract_rules\" \"a\" {\n name = \"drifts\"\n rule {\n  host = \"ABC\"\n }\n rule {\n  host = \"DEF\"\n  proto = \"udp\"\n }\n}\n";
+    w.apply(cfg);
+    w.converged(cfg);
+}
+
 fn a_computed_value_that_is_null_in_a_set_does_not_lose_the_spelling(engine: &'static str) {
     let w = Workspace::new(engine);
     let cfg =
@@ -589,6 +634,9 @@ on_each_engine!(
     a_resource_can_be_larger_than_a_grpc_default,
     an_interrupted_open_is_closed,
     an_interrupted_create_keeps_its_object,
+    a_terminated_create_keeps_its_object,
+    the_provider_exits_when_asked,
+    a_changed_computed_value_in_a_set_does_not_lose_the_spelling,
     a_computed_value_that_is_null_in_a_set_does_not_lose_the_spelling,
     a_refresh_that_forgets_is_an_error_however_the_rest_is_spelled,
     equal_blocks_inside_a_set_element_collapse,

@@ -121,6 +121,12 @@ new Provider()
       const rule = planned.rule.map((r, i) => ({ ...r, host: r.host?.toLowerCase(), id: `${i}` }));
       return { rule: rule.reverse() };
     },
+    // The computed value changes with every refresh.
+    async read({ rule }) {
+      return {
+        rule: rule.map((r) => ({ ...r, host: r.host?.toLowerCase(), id: `${r.id}+` })).reverse(),
+      };
+    },
   })
   // Elements that a default can make equal, with and without a computed field.
   .resource("contract_duplicates", {
@@ -157,10 +163,29 @@ new Provider()
       if (mode === "ok") result.token = "t";
       return { result, private: JSON.stringify({ log, mode }) };
     },
-    async close(handle) {
+    // Not async, as plain JS may do it.
+    close(handle) {
       const { log, mode } = JSON.parse(handle);
       appendFileSync(log, "close\n");
       if (mode === "bad close") throw new Error("close failed");
+    },
+  })
+  .dataSource("contract_host", {
+    schema: z.object({
+      host: z.string().transform((s) => s.toLowerCase()),
+      ip: z.string().meta({ computed: true }),
+    }),
+    async read({ host }) {
+      return { host: host.toLowerCase(), ip: "10.0.0.1" };
+    },
+  })
+  // Blocks JS until the interrupt is long since sent, with another call waiting.
+  .resource("contract_blocking", {
+    schema: z.object({ log: z.string() }),
+    async create(planned) {
+      appendFileSync(planned.log, "blocking\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+      return planned;
     },
   })
   // Creates an object, then waits until it times out or is told to stop.
@@ -174,10 +199,9 @@ new Provider()
       ctx.setPrivate("etag-1");
       ctx.checkpoint({ ...planned, id: "slow-1" });
       appendFileSync(planned.log, "create\n");
-      await new Promise((resolve) => {
-        const alive = setInterval(() => {}, 1000);
-        ctx.signal.addEventListener("abort", () => resolve(clearInterval(alive)));
-      });
+      if (!ctx.cancelled) {
+        await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve));
+      }
       if (!ctx.cancelled) throw new Error("ctx.cancelled is stale");
       appendFileSync(planned.log, "cancelled\n");
       throw new Error("create interrupted");
