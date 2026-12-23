@@ -279,7 +279,7 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
 - **Results keep the user's spelling.** Decoding canonicalizes quotient fields, but core
   compares results byte for byte, so `normalize::keep_spelling` (TS: `keepSpelling`)
   restores the planned/current spelling where both are the same member. A set
-  element takes what fits from every given one, the most similar last, rather than from
+  element takes what fits from every given one, the most similar last (settings count before computed values), rather than from
   "its own": a refresh may have changed anything about it, and a wrong guess would lose
   the spelling, which can force a replacement.
 - **Diagnostics are not redacted**, so no error may quote an attribute's value.
@@ -532,11 +532,11 @@ meta-backed factory + dynamic seam). Gotchas worth knowing before touching this:
 - **`EphemeralFromResource<R>`** is the opt-in auto-derive: it `impl`s `Ephemeral`
   for any `Resource` (Open = create, Close = delete), serializing the created
   model and the private state `create` set into its own (via `facet_json`) so `close`
-  can reconstruct both for `delete`.
+  can reconstruct both for `delete`. No renew; the created object leaks on interrupt —
+  for cheap, reversible resources only.
 - **An interrupted run does not close open ephemerals.** Neither engine sends
   `CloseEphemeralResource` after a Ctrl-C (OpenTofu 1.12, Terraform 1.15), so a lease
-  needs an expiry of its own. An `open` that is itself interrupted we do clean up. No renew; the created object leaks on interrupt — for cheap,
-  reversible resources only.
+  needs an expiry of its own. An `open` that is itself interrupted we do clean up.
 
 **List resources** (`list.rs`) are another separate primitive: a queryable
 enumeration of existing instances of the managed resource of the **same type

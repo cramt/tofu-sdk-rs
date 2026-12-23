@@ -78,7 +78,7 @@ use std::convert::TryFrom;
 use std::sync::Arc;
 
 use facet::{Def, Facet, Shape, Type as FType, UserType};
-use terraform_value::{wrapper_of, Value};
+use terraform_value::{wrapper_of, Value, Wrapper};
 
 /// A value-level canonicalizer: maps a `Value` to its canonical representative.
 /// For a quotient type it is `to_proxy(parse(v))`; for anything it never sees as a
@@ -345,20 +345,16 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
             // element is which (a refresh may have changed anything about it): take what
             // fits from all of them, the most similar one last so that it decides.
             let canonical = |v: &Value| terraform_codec::canonicalize_through_shape(d.t, v);
+            let element = Element::of(d.t);
             let given: Vec<_> = given.iter().map(|g| (canonical(g), g)).collect();
             for new in new {
                 let own = canonical(new);
                 let mut ranked: Vec<_> = given
                     .iter()
-                    .map(|(canonical, g)| (differences(canonical, &own), *g))
+                    .filter(|(canonical, _)| element.may_share_spelling(canonical, &own))
+                    .map(|(canonical, g)| (element.distance(canonical, &own), *g))
                     .collect();
-                ranked.sort_by_key(|(differences, _)| *differences);
-                if ranked
-                    .first()
-                    .is_some_and(|(differences, _)| *differences == 0)
-                {
-                    ranked.truncate(1);
-                }
+                ranked.sort_by_key(|(distance, _)| *distance);
                 for (_, given) in ranked.into_iter().rev() {
                     keep_spelling(d.t, given, new);
                 }
@@ -376,6 +372,69 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
             }
         }
         _ => {}
+    }
+}
+
+/// The fields of a set's element type, for comparing two elements. None if it is not a
+/// struct.
+struct Element(Vec<ElementField>);
+
+struct ElementField {
+    name: &'static str,
+    computed: bool,
+    quotient: bool,
+}
+
+impl Element {
+    fn of(shape: &'static Shape) -> Self {
+        let fields = match &shape.ty {
+            FType::User(UserType::Struct(st)) if !shape.has_any_proxy() => st.fields,
+            _ => &[],
+        };
+        let field = |f: &facet::Field| ElementField {
+            name: f.rename.unwrap_or(f.name),
+            computed: matches!(wrapper_of(f.shape()), Some((Wrapper::Computed, _))),
+            quotient: has_quotient(f.shape()),
+        };
+        Element(fields.iter().map(field).collect())
+    }
+
+    /// The number of settings that differ, then of computed values: those say little
+    /// about which element is which.
+    fn distance(&self, a: &Value, b: &Value) -> (usize, usize) {
+        if self.0.is_empty() {
+            return (differences(a, b), 0);
+        }
+        let count = |computed: bool| {
+            let fields = self.0.iter().filter(|f| f.computed == computed);
+            fields
+                .map(|f| differences(member(a, f.name), member(b, f.name)))
+                .sum()
+        };
+        (count(false), count(true))
+    }
+
+    /// Whether the canonical elements `a` and `b` agree on any quotient. Only saves time:
+    /// respelling one from the other would do nothing otherwise.
+    fn may_share_spelling(&self, a: &Value, b: &Value) -> bool {
+        let nested = |v: &Value| {
+            matches!(
+                v,
+                Value::List(_) | Value::Set(_) | Value::Map(_) | Value::Object(_)
+            )
+        };
+        self.0.is_empty()
+            || self.0.iter().filter(|f| f.quotient).any(|f| {
+                let (a, b) = (member(a, f.name), member(b, f.name));
+                nested(a) || a == b
+            })
+    }
+}
+
+fn member<'a>(object: &'a Value, name: &str) -> &'a Value {
+    match object {
+        Value::Object(o) => o.get(name).unwrap_or(&Value::Null),
+        _ => &Value::Null,
     }
 }
 
@@ -452,6 +511,53 @@ mod tests {
             keep_spelling(shape, &given, &mut new);
             assert_eq!(new, nodes([["ABC", "up", "ok"], ["XYZ", "up", "ok"]]));
         }
+    }
+
+    #[test]
+    fn a_set_element_prefers_the_spelling_of_the_one_with_its_settings() {
+        #[derive(facet::Facet, PartialEq, Eq, Hash)]
+        struct Rule {
+            port: Option<String>,
+            host: terraform_value::Computed<Option<CiId>>,
+            status: terraform_value::Computed<String>,
+        }
+        let shape = <std::collections::HashSet<Rule> as facet::Facet>::SHAPE;
+        let s = |v: &str| Value::String(v.into());
+        let rules = |rules: [[Value; 3]; 2]| {
+            let rule = |[port, host, status]: [Value; 3]| {
+                Value::Object(BTreeMap::from([
+                    ("port".to_string(), port),
+                    ("host".to_string(), host),
+                    ("status".to_string(), status),
+                ]))
+            };
+            Value::Set(rules.map(rule).to_vec())
+        };
+        // One host, spelled two ways: the port tells which is which, not the status.
+        let given = rules([
+            [s("80"), s("ABC"), s("up")],
+            [s("443"), s("Abc"), s("starting")],
+        ]);
+        let mut new = rules([[s("80"), s("abc"), s("up")], [s("443"), s("abc"), s("up")]]);
+        keep_spelling(shape, &given, &mut new);
+        let kept = rules([[s("80"), s("ABC"), s("up")], [s("443"), s("Abc"), s("up")]]);
+        assert_eq!(new, kept);
+        // An element that leaves the host open agrees with everything, but has no
+        // spelling to offer.
+        let given = rules([
+            [Value::Null, Value::Unknown, s("up")],
+            [Value::Null, s("ABC"), Value::Unknown],
+        ]);
+        let mut new = rules([
+            [Value::Null, s("other"), s("up")],
+            [Value::Null, s("abc"), s("up")],
+        ]);
+        keep_spelling(shape, &given, &mut new);
+        let kept = rules([
+            [Value::Null, s("other"), s("up")],
+            [Value::Null, s("ABC"), s("up")],
+        ]);
+        assert_eq!(new, kept);
     }
 
     #[test]

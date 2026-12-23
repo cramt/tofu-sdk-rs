@@ -186,6 +186,7 @@ new Provider()
         .array(
           z.object({
             host: z.string().transform((s) => s.toLowerCase()).meta({ forceNew: true }),
+            port: z.string().optional(),
             proto: z.string().optional().meta({ computed: true }),
             cidr: z.string().optional().meta({ computed: true }),
           }),
@@ -196,6 +197,7 @@ new Provider()
       return {
         rule: rule.map((r) => ({
           host: r.host.toLowerCase(),
+          port: r.port,
           proto: r.proto ?? "tcp",
           cidr: r.cidr ?? "any",
         })),

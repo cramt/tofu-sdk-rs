@@ -434,8 +434,8 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
   // decides, or among equals the one at the same index.
   const element = (inner: z.ZodType, from: unknown[]) => (r: unknown, i: number) =>
     (i in from ? [from[i], ...from] : from)
-      .map((g) => ({ g, distance: differences(g, respell(inner, g, r)) }))
-      .sort((a, b) => a.distance - b.distance)
+      .map((g) => ({ g, distance: distance(inner, g, respell(inner, g, r)) }))
+      .sort((a, b) => a.distance[0] - b.distance[0] || a.distance[1] - b.distance[1])
       .reduceRight((value, { g }) => respell(inner, g, value), r);
   switch (d.type) {
     case "object": {
@@ -464,6 +464,22 @@ function respell(t: z.ZodType, given: unknown, result: unknown): unknown {
     default:
       return result;
   }
+}
+
+/**
+ * The number of settings in which `value` differs from `given`, then of computed values:
+ * those say little about which element is which, and nothing where the plan left them open.
+ */
+function distance(t: z.ZodType, given: unknown, value: unknown): [number, number] {
+  const { shape } = zdef(peel(t).core);
+  if (!shape || !isKnown(given) || !isKnown(value)) return [differences(given, value), 0];
+  const distance: [number, number] = [0, 0];
+  for (const [k, ft] of Object.entries(shape)) {
+    const [g, v] = [given, value].map((o) => (o as Record<string, unknown>)[k]);
+    const computed = peel(ft).meta.computed === true;
+    if (!computed || isKnown(g)) distance[computed ? 1 : 0] += differences(g, v);
+  }
+  return distance;
 }
 
 /** How many values differ between `a` and `b`. */

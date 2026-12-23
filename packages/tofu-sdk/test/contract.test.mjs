@@ -244,13 +244,19 @@ test("an interrupt is not the business of calls that are over", () => {
 });
 
 test("filling in unset values does not cost an element its spelling", () => {
-  inWorkspace(({ apply, run }) => {
-    const config = `resource "contract_fills_in" "a" {\n  rule = [{ host = "ABC", proto = "tcp", cidr = "any" }, { host = "XYZ" }]\n}\n`;
-    const r = apply(config);
-    assert.equal(r.status, 0, r.out);
-    const plan = run(config, "plan", "-detailed-exitcode");
-    assert.equal(plan.status, 0, plan.out);
-  });
+  for (const rules of [
+    `{ host = "ABC", proto = "tcp", cidr = "any" }, { host = "XYZ" }`,
+    // One host, spelled two ways: only the port tells which is which.
+    `{ host = "Abc", port = "443", proto = "tcp", cidr = "any" }, { host = "ABC", port = "80" }`,
+  ]) {
+    inWorkspace(({ apply, run }) => {
+      const config = `resource "contract_fills_in" "a" {\n  rule = [${rules}]\n}\n`;
+      const r = apply(config);
+      assert.equal(r.status, 0, r.out);
+      const plan = run(config, "plan", "-detailed-exitcode");
+      assert.equal(plan.status, 0, plan.out);
+    });
+  }
 });
 
 test("the provider exits when asked", () => {
