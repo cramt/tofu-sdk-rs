@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-changed=proto/tfplugin6.proto");
+    println!("cargo:rerun-if-changed=proto");
     println!("cargo:rerun-if-env-changed=PROTOC");
 
     // Make sure protoc's bundled well-known types are on the include path so
@@ -25,8 +25,14 @@ fn main() {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&[PathBuf::from("proto/tfplugin6.proto")], &includes)
-        .expect("failed to compile tfplugin6.proto");
+        .compile_protos(
+            &[
+                PathBuf::from("proto/tfplugin6.proto"),
+                PathBuf::from("proto/grpc_controller.proto"),
+            ],
+            &includes,
+        )
+        .expect("failed to compile the protos");
 }
 
 /// Best-effort discovery of protoc's `include` directory (sibling of `bin`),

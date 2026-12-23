@@ -617,7 +617,7 @@ impl tfplugin6::provider_server::Provider for ProviderService {
             }
         }
 
-        if let Some(path) = duplicate_set_element(&plan.planned, block.fields()) {
+        if let Some(path) = duplicate_set_element(&config, block.fields()) {
             let diag = Diag::error(
                 format!("`{}` contains the same element twice", path.join(".")),
                 "Two elements are equal once their defaults are filled in. Remove one.",

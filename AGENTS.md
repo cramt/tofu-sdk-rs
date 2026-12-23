@@ -97,12 +97,13 @@ provider-defined functions) by calling async JS handlers over
 facet (never hand-rolled). Functions take a signature JSON (ordered cty `params`,
 optional `variadic`, `return`) and receive their already-decoded arguments as a
 positional JSON array. The **handler `Ctx`** is threaded to resource/data-source
-handlers via a `{ ctx: { private, cancelled }, value }` request envelope and a
-`{ value, ctx: { private?, warnings? } }` response (`call_with_ctx` in the addon):
-incoming private/cancellation come from the ambient `current_ctx()`, the
-handler's `setPrivate`/`warn` are written back to it, and the JS call is raced
-against `CancellationToken::run_until_cancelled` so `StopProvider` aborts the
-dispatch — the TS analog of Rust's `&mut Ctx`. All schema shaping
+handlers via a `{ ctx: { call, private, cancelled }, value }` request envelope and a
+`{ value, ctx: { warnings?, progress? } }` response (`call_with_ctx` in the addon) —
+the TS analog of Rust's `&mut Ctx`. `setPrivate` and `checkpoint` don't wait for the
+response: they call into the addon with the `call` id, so they count even if the
+handler then times out. On `StopProvider` the addon aborts the call's `ctx.signal`
+through `onCancel` and **keeps waiting for the handler**: JS can't be stopped from
+outside, so abandoning it would orphan whatever it goes on to create. All schema shaping
 (singular/plural data sources, search keys, function signatures) stays in JS; Rust
 stays schema-agnostic. Variadic functions register through the same `function`
 method with a `variadic` element in the signature JSON (the service decodes args
@@ -267,8 +268,8 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   rebuilt from config (`plan_sets`), taking computed values from the prior element with
   the same settings (a maximum matching, since unset optional + computed attributes fit
   anything): core pairs elements without knowing our defaults and gets it wrong. Block
-  elements that a default makes equal collapse into one; in a set-nested attribute that
-  is an error, because core counts those.
+  elements that a default makes equal collapse into one, at any depth; in a set-nested
+  attribute that is an error (computed fields or not), because core counts those.
 - **Stored state may predate an attribute's default.** Handlers get such state with the
   default filled in (`with_defaults`), so read/update/delete can't fail on it, and a
   missing default never forces replacement. A refresh is believed: a handler that just
@@ -320,8 +321,7 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   null, which is how state spells "no value (yet)".
 - **Failures keep state.** `ResourceCtx::checkpoint` records progress in the ctx sink,
   so it survives an `Err`, a panic and a timeout alike; without one, state stays at
-  prior. The TS `ctx.checkpoint` survives a throw, but not a timeout/cancel (the addon
-  has stopped listening).
+  prior.
 - **Attribute defaults** come from `#[facet(terraform::default("…"))]` (a
   struct-payload attr → its consumer crate needs `terraform-attrs` directly), parsed
   against the attribute's cty type (a bad literal is a build error). The field can be a
@@ -436,8 +436,14 @@ it; keep it static. The preset is exposed via the package.json `exports` subpath
   self-signed CA cert that the host pins, and do not require a client cert. See
   `terraform-runtime/src/tls.rs`.
 - **Do not watch stdin for shutdown** — non-interactive launches inherit a
-  closed stdin and would exit before the host connects. Shutdown is SIGTERM /
-  Ctrl-C only (`serve.rs`).
+  closed stdin and would exit before the host connects. The host asks for shutdown
+  through go-plugin's `GRPCController` (`serve.rs`); a plugin that ignores it costs two
+  seconds per launch, several launches per run. SIGTERM works too.
+- **SIGINT must be ignored, not obeyed.** Ctrl-C reaches the whole process group; the
+  host then still sends `StopProvider`, awaits in-flight work and closes ephemerals. In
+  Node, `serve()` also has to replace the default signal handlers (they re-raise, and
+  tokio chains to them: an endless loop), and handlers are weak `ThreadsafeFunction`s so
+  the process can exit.
 - **`GetProviderSchema` must always include a provider block** (empty if the
   provider takes no config) or Terraform errors "missing provider schema".
 
@@ -522,8 +528,8 @@ meta-backed factory + dynamic seam). Gotchas worth knowing before touching this:
   converted in `service.rs::to_timestamp` (needs `prost-types`).
 - **`EphemeralFromResource<R>`** is the opt-in auto-derive: it `impl`s `Ephemeral`
   for any `Resource` (Open = create, Close = delete), serializing the created
-  model into private state (via `facet_json`) so `close` can reconstruct it for
-  `delete`. No renew; the created object leaks on interrupt — for cheap,
+  model and the private state `create` set into its own (via `facet_json`) so `close`
+  can reconstruct both for `delete`. No renew; the created object leaks on interrupt — for cheap,
   reversible resources only.
 
 **List resources** (`list.rs`) are another separate primitive: a queryable
@@ -605,7 +611,10 @@ config model is a plain `#[derive(Facet)]` struct with no name marker and the
   binding's state store has a schema-contract engine test (`test/e2e-tf.test.mjs`),
   on top of the Rust direct service-call tests (`state_store_*`, which cover the
   full byte/lock lifecycle) and the protocol-level `GetProviderSchema`/`GetMetadata`
-  assertion.
+  assertion. No released engine *uses* a `state_store` yet, so the lifecycle test
+  (`a_state_store_holds_the_state` in `contract-provider`) needs an experimental build
+  and is `#[ignore]`d. Run it after touching state stores:
+  `TERRAFORM_EXPERIMENTAL=$(nix build .#terraform-experimental --print-out-paths)/bin/terraform cargo test -p contract-provider -- --ignored`.
 
 **Actions** (`action.rs`) are Terraform's imperative-action primitive — an
 `action "<type>" "<label>" {}` block triggered by a resource's `lifecycle {

@@ -239,24 +239,44 @@ impl<E: Ephemeral> DynEphemeral for EphemeralAdapter<E> {
 ///   object **leaks** — there is no state row to clean it up later. Self-expiring
 ///   resources (those with a TTL) avoid this; arbitrary infra does not.
 ///
-/// `open` stashes the created model into private state (as JSON) so `close` can
-/// reconstruct it and call `delete` — the protocol gives `close` nothing else.
+/// `open` stashes the created model and its private state into the ephemeral's own
+/// private state (as JSON) so `close` can reconstruct them and call `delete` — the
+/// protocol gives `close` nothing else.
 pub struct EphemeralFromResource<R>(pub R);
+
+/// What `close` needs to delete the object.
+#[derive(Facet)]
+struct Handle {
+    /// The created model, as JSON.
+    model: String,
+    /// The private state `create` left for `delete`.
+    private: Vec<u8>,
+}
 
 impl<R: Resource> EphemeralFromResource<R> {
     /// Delete an object whose `open` is about to fail, going by what `create`
     /// returned and checkpointed. Without either there is nothing to go by.
     async fn clean_up(&self, ctx: &mut Ctx, returned: Option<Value>) {
         let checkpoint = ctx.take_checkpoint();
+        // Left in place, it would pass for a handle that still needs closing.
+        let private = ctx.take_private();
         let state = match (returned, checkpoint) {
             (Some(r), c) => r.unknowns_from(&c.unwrap_or(Value::Null)),
             (None, Some(c)) => c,
             (None, None) => return,
         };
         let failed = match from_value(&state) {
-            Ok(model) => self.0.delete(ctx, model).await.err().map(|e| e.summary),
+            Ok(model) => {
+                let mut ctx = ctx.with_private(private);
+                self.0
+                    .delete(&mut ctx, model)
+                    .await
+                    .err()
+                    .map(|e| e.summary)
+            }
             Err(e) => Some(e.to_string()),
         };
+        ctx.take_private();
         if let Some(reason) = failed {
             ctx.warn("could not clean up a half-created object", reason);
         }
@@ -296,9 +316,17 @@ impl<R: Resource> Ephemeral for EphemeralFromResource<R> {
                 path.join(".")
             )));
         }
-        match facet_json::to_string(&created) {
+        let private = ctx.take_private();
+        let handle = facet_json::to_string(&created).and_then(|model| {
+            facet_json::to_string(&Handle {
+                model,
+                private: private.clone(),
+            })
+        });
+        match handle {
             Ok(json) => ctx.set_private(json.into_bytes()),
             Err(e) => {
+                ctx.set_private(private);
                 self.clean_up(ctx, state).await;
                 return Err(EphemeralError::new("failed to record ephemeral handle")
                     .with_detail(e.to_string()));
@@ -313,11 +341,16 @@ impl<R: Resource> Ephemeral for EphemeralFromResource<R> {
             // Nothing was opened (or already closed); nothing to delete.
             return Ok(());
         }
-        let prior: R::Model = facet_json::from_slice(&private).map_err(|e| {
-            EphemeralError::new("failed to read ephemeral handle for close")
-                .with_detail(e.to_string())
-        })?;
-        self.0.delete(ctx, prior).await?;
+        let unreadable = |e: String| {
+            EphemeralError::new("failed to read ephemeral handle for close").with_detail(e)
+        };
+        let handle: Handle =
+            facet_json::from_slice(&private).map_err(|e| unreadable(e.to_string()))?;
+        let model: R::Model =
+            facet_json::from_str(&handle.model).map_err(|e| unreadable(e.to_string()))?;
+        self.0
+            .delete(&mut ctx.with_private(handle.private), model)
+            .await?;
         Ok(())
     }
 

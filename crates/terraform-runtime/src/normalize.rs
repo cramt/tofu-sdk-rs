@@ -341,9 +341,17 @@ pub(crate) fn keep_spelling(shape: &'static Shape, given: &Value, new: &mut Valu
             }
         }
         (Def::Set(d), Value::Set(given), Value::Set(new)) => {
+            // An element is the given one it equals once respelled, going by what both
+            // of them know.
             for new in new {
-                if let Some(given) = given.iter().find_map(|g| respelled(g, new, d.t)) {
-                    *new = given;
+                let same = given.iter().find_map(|g| {
+                    let mut candidate = new.clone();
+                    keep_spelling(d.t, g, &mut candidate);
+                    (g.clone().unknowns_from(&candidate) == candidate.clone().unknowns_from(g))
+                        .then_some(candidate)
+                });
+                if let Some(same) = same {
+                    *new = same;
                 }
             }
         }

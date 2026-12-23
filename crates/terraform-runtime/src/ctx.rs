@@ -132,6 +132,19 @@ impl Ctx {
         self.lock().checkpoint.take()
     }
 
+    /// Take back what [`set_private`](Ctx::set_private) stored, likewise.
+    pub(crate) fn take_private(&mut self) -> Vec<u8> {
+        self.lock().private_out.take().unwrap_or_default()
+    }
+
+    /// This context for a handler whose private state is `private`.
+    pub(crate) fn with_private(&self, private: Vec<u8>) -> Ctx {
+        Ctx {
+            private_in: private.into(),
+            ..self.clone()
+        }
+    }
+
     /// Whether `StopProvider` has been received — poll this in long loops.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()

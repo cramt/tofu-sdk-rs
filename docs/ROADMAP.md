@@ -302,8 +302,8 @@ and acks. Each dispatch is scoped under a `CANCEL` task-local; handlers read it
 via `terraform_runtime::current_cancellation()` (re-exports `CancellationToken`).
 
 - **Current:** `stop_provider` is in the `unimplemented_unary!` list in
-  `service.rs` (returns `Unimplemented`). Shutdown is SIGTERM/Ctrl-C only
-  (`serve.rs`); do not watch stdin.
+  `service.rs` (returns `Unimplemented`). Shutdown is go-plugin's
+  `GRPCController` or SIGTERM (`serve.rs`), never SIGINT; do not watch stdin.
 - **Approach:** implement `stop_provider` to trip a `CancellationToken`
   (tokio-util) shared into handler dispatch; pass it via handler `ctx` (ties in
   with 1.2's plan ctx — consider a shared request context now). Acknowledge with
@@ -650,7 +650,7 @@ ephemeral resources, **provider-defined functions** (`function` /
 (single/list/set), **unordered sets** (`z.set` scalar + the `set` disposition,
 with JS `Set`⇄array marshaling), the handler **`ctx`** (success-path warnings,
 private state, cancellation — threaded via a `{ctx, value}` envelope +
-`run_until_cancelled`), **semantic-equality normalization** (a `z.transform`
+a live `ctx.signal`), **semantic-equality normalization** (a `z.transform`
 quotient field auto-suppresses diffs through `modifyPlan`'s `keepPrior`, the TS
 mirror of `Canon::harvest`), **`moveState`** (cross-type `moved {}`): an
 optional `moveState(sourceTypeName, sourceState, ctx)` hook over the defaulted

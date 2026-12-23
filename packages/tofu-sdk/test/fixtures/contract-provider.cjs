@@ -145,13 +145,42 @@ new Provider()
     },
   })
   .ephemeral("contract_lease", {
-    schema: z.object({ log: z.string(), token: z.string().meta({ computed: true }) }),
-    async open(config) {
-      appendFileSync(config.log, "open\n");
-      return { result: { ...config }, private: config.log };
+    schema: z.object({
+      log: z.string(),
+      mode: z.string(),
+      host: z.string().transform((s) => s.toLowerCase()),
+      token: z.string().meta({ computed: true }),
+    }),
+    async open({ log, mode, host }) {
+      appendFileSync(log, "open\n");
+      const result = { log, mode, host: host.toLowerCase() };
+      if (mode === "ok") result.token = "t";
+      return { result, private: JSON.stringify({ log, mode }) };
     },
-    async close(log) {
+    async close(handle) {
+      const { log, mode } = JSON.parse(handle);
       appendFileSync(log, "close\n");
+      if (mode === "bad close") throw new Error("close failed");
+    },
+  })
+  // Creates an object, then waits until it times out or is told to stop.
+  .resource("contract_slow", {
+    schema: z.object({
+      log: z.string(),
+      id: z.string().meta({ computed: true }),
+      timeouts: z.object({ create: z.string().optional() }).optional().meta({ block: true }),
+    }),
+    async create(planned, ctx) {
+      ctx.setPrivate("etag-1");
+      ctx.checkpoint({ ...planned, id: "slow-1" });
+      appendFileSync(planned.log, "create\n");
+      await new Promise((resolve) => {
+        const alive = setInterval(() => {}, 1000);
+        ctx.signal.addEventListener("abort", () => resolve(clearInterval(alive)));
+      });
+      if (!ctx.cancelled) throw new Error("ctx.cancelled is stale");
+      appendFileSync(planned.log, "cancelled\n");
+      throw new Error("create interrupted");
     },
   })
   .resource("contract_secret", {

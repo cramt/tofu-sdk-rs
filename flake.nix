@@ -34,6 +34,14 @@
           ];
         };
       in {
+        # Released Terraform refuses to use a provider's state store. This one, with
+        # experiments compiled in, runs the test in crates/contract-provider that needs it.
+        # Remove once `state_store` works in a release.
+        packages.terraform-experimental = pkgs.terraform.overrideAttrs (old: {
+          ldflags = (old.ldflags or []) ++ ["-X main.experimentsAllowed=yes"];
+          doCheck = false;
+        });
+
         devShells.default = pkgs.mkShell {
           name = "tofu-sdk-rs";
 

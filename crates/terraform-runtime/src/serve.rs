@@ -10,12 +10,18 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls::ServerConfig;
+use terraform_tfplugin6::go_plugin::{
+    grpc_controller_server::{GrpcController, GrpcControllerServer},
+    Empty,
+};
 use terraform_tfplugin6::tfplugin6::provider_server::ProviderServer;
 use tokio::net::UnixListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_stream::StreamExt as _;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
+use tonic::{Request, Response, Status};
 
 use crate::builder::Provider;
 use crate::handshake::{self, HandshakeError};
@@ -45,8 +51,8 @@ pub enum ServeError {
 /// Serve `provider` over the plugin protocol, reading configuration from the
 /// process environment (the normal entry point from `main`).
 ///
-/// Blocks until the process is signalled (SIGTERM/Ctrl-C) — Terraform terminates
-/// the plugin subprocess when it is done with it.
+/// Blocks until Terraform is done with the plugin and shuts it down, or the process
+/// gets a SIGTERM.
 pub async fn serve(provider: Provider) -> Result<(), ServeError> {
     // Bridge `tracing` to Terraform's log stream first, so the handshake and
     // setup steps below are visible under `TF_LOG`.
@@ -88,6 +94,21 @@ pub async fn serve(provider: Provider) -> Result<(), ServeError> {
     result
 }
 
+/// The host's way of asking the plugin to exit. Without it, the host waits two seconds
+/// before it kills the process, several times per run.
+struct Controller(CancellationToken);
+
+#[tonic::async_trait]
+impl GrpcController for Controller {
+    async fn shutdown(&self, _: Request<Empty>) -> Result<Response<Empty>, Status> {
+        self.0.cancel();
+        Ok(Response::new(Empty {}))
+    }
+}
+
+/// The largest request accepted, the same as HashiCorp's plugin SDK.
+const MAX_MESSAGE_SIZE: usize = 256 << 20;
+
 /// Run the gRPC server on an already-bound listener until shutdown.
 ///
 /// When `tls` is set we terminate TLS ourselves with a tokio-rustls acceptor
@@ -97,7 +118,13 @@ async fn run_server(
     listener: UnixListener,
     tls: Option<Arc<ServerConfig>>,
 ) -> Result<(), ServeError> {
-    let router = Server::builder().add_service(ProviderServer::new(ProviderService::new(provider)));
+    // tonic's 4 MiB default is smaller than one state chunk, let alone a big resource.
+    let service = ProviderServer::new(ProviderService::new(provider))
+        .max_decoding_message_size(MAX_MESSAGE_SIZE);
+    let shutdown = CancellationToken::new();
+    let router = Server::builder()
+        .add_service(service)
+        .add_service(GrpcControllerServer::new(Controller(shutdown.clone())));
 
     match tls {
         Some(config) => {
@@ -112,12 +139,15 @@ async fn run_server(
                 }
             });
             router
-                .serve_with_incoming_shutdown(incoming, shutdown_signal())
+                .serve_with_incoming_shutdown(incoming, shutdown_signal(shutdown))
                 .await?;
         }
         None => {
             router
-                .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown_signal())
+                .serve_with_incoming_shutdown(
+                    UnixListenerStream::new(listener),
+                    shutdown_signal(shutdown),
+                )
                 .await?;
         }
     }
@@ -143,15 +173,17 @@ fn unique_socket_path() -> PathBuf {
 
 /// Completes when the host asks the plugin to stop.
 ///
-/// Terraform manages the plugin's lifecycle: when it is done it kills the
-/// subprocess (after an attempted graceful stop), so reacting to SIGTERM/Ctrl-C
-/// is sufficient. We deliberately do **not** watch stdin for EOF — in
+/// Terraform manages the plugin's lifecycle: when it is done it calls the
+/// [`Controller`]. SIGTERM works as well. SIGINT is caught and ignored: a Ctrl-C in the terminal reaches the whole
+/// process group, and the host still needs us to answer `StopProvider`, finish what is
+/// in flight and close ephemerals. We deliberately do **not** watch stdin for EOF — in
 /// non-interactive contexts (CI, `tofu providers schema`) the plugin inherits an
 /// already-closed stdin, which would make it shut down before the host can even
 /// connect.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+async fn shutdown_signal(requested: CancellationToken) {
+    let ignore_ctrl_c = async {
+        while tokio::signal::ctrl_c().await.is_ok() {}
+        std::future::pending::<()>().await
     };
 
     #[cfg(unix)]
@@ -168,7 +200,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => {}
+        _ = ignore_ctrl_c => {}
         _ = terminate => {}
+        _ = requested.cancelled() => {}
     }
 }

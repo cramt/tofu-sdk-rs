@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const fixture = join(
@@ -14,6 +14,17 @@ const fixture = join(
   "fixtures",
   "contract-provider.cjs",
 );
+
+/** The engines differ in what they enforce, so every contract runs on both. */
+let engine;
+function test(name, body) {
+  for (const e of ["tofu", "terraform"]) {
+    nodeTest(`${name} (${e})`, () => {
+      engine = e;
+      body();
+    });
+  }
+}
 
 /** Run `body` in a throwaway workspace with the fixture provider installed. */
 function inWorkspace(body) {
@@ -24,21 +35,35 @@ function inWorkspace(body) {
       join(dir, "tofurc"),
       `provider_installation {\n  dev_overrides { "example/contract" = "${dir}" }\n  direct {}\n}\n`,
     );
-    const run = (config, ...args) => {
+    const spawn = (config, command, ...args) => {
       writeFileSync(
         join(dir, "main.tf"),
         `terraform {\n  required_providers {\n    contract = { source = "example/contract" }\n  }\n}\n${config}`,
       );
-      const r = spawnSync("tofu", [...args, "-no-color"], {
+      const r = spawnSync(command, args, {
         cwd: dir,
         env: { ...process.env, TF_CLI_CONFIG_FILE: join(dir, "tofurc") },
         encoding: "utf8",
       });
       return { status: r.status, out: r.stdout + r.stderr };
     };
+    const run = (config, ...args) => spawn(config, engine, ...args, "-no-color");
+    // A Ctrl-C once `log` exists: it goes to the whole process group, provider included.
+    const interrupt = (config, log, ...args) =>
+      spawn(
+        config,
+        "bash",
+        "-c",
+        `set -m; "$@" & until [ -e "$0" ]; do sleep 0.1; done; kill -INT -- -$!; wait $!`,
+        log,
+        engine,
+        ...args,
+        "-no-color",
+      );
     body({
       dir,
       run,
+      interrupt,
       apply: (config) => run(config, "apply", "-auto-approve"),
       state: () => readFileSync(join(dir, "terraform.tfstate"), "utf8"),
     });
@@ -142,24 +167,55 @@ test("a reordered set gets its spelling back element by element", () => {
   });
 });
 
-test("set elements that a default makes equal converge or are reported", () => {
-  inWorkspace(({ apply, run }) => {
+test("set elements that a default makes equal are reported", () => {
+  inWorkspace(({ run }) => {
     const config = (name) =>
       `resource "contract_duplicates" "a" {\n  ${name} = [{ port = "80" }, { port = "80", proto = "tcp" }]\n}\n`;
-    const plain = run(config("plain"), "plan");
-    assert.match(plain.out, /`plain` contains the same element twice/);
-    const tracked = apply(config("tracked"));
-    assert.equal(tracked.status, 0, tracked.out);
-    assert.equal(run(config("tracked"), "plan", "-detailed-exitcode").status, 0);
+    // Even with a computed `id`: they only stay two while the provider numbers them.
+    for (const name of ["plain", "tracked"]) {
+      const { out } = run(config(name), "plan");
+      assert.match(out, new RegExp(`\`${name}\` contains the same element twice`));
+    }
   });
 });
 
-test("an ephemeral whose result is rejected is still closed", () => {
-  inWorkspace(({ dir, run }) => {
+test("an ephemeral is closed exactly once, however open goes", () => {
+  for (const [mode, ...errors] of [
+    ["ok"],
+    ["forgets", /open produced an invalid\s+value/],
+    ["bad close", /open produced an invalid\s+value/, /close failed/],
+  ]) {
+    inWorkspace(({ dir, run }) => {
+      const log = join(dir, "log");
+      const r = run(
+        `ephemeral "contract_lease" "a" {\n  log = "${log}"\n  mode = "${mode}"\n  host = "ABC"\n}\n`,
+        "plan",
+      );
+      assert.equal(r.status === 0, errors.length === 0, r.out);
+      for (const error of errors) assert.match(r.out, error);
+      assert.equal(readFileSync(log, "utf8"), "open\nclose\n");
+    });
+  }
+});
+
+test("a create that times out or is interrupted keeps its object", () => {
+  const config = (log, timeouts) =>
+    `resource "contract_slow" "a" {\n  log = "${log}"\n${timeouts}}\n`;
+  const kept = (state) => {
+    assert.match(state, /slow-1/, "orphaned the object");
+    assert.match(state, /ZXRhZy0x/, "lost the private state");
+  };
+  inWorkspace(({ dir, apply, state }) => {
+    const r = apply(config(join(dir, "log"), '  timeouts {\n    create = "1s"\n  }\n'));
+    assert.match(r.out, /create timed out/);
+    kept(state());
+  });
+  inWorkspace(({ dir, interrupt, state }) => {
     const log = join(dir, "log");
-    const r = run(`ephemeral "contract_lease" "a" {\n  log = "${log}"\n}\n`, "plan");
-    assert.match(r.out, /open produced an invalid\s+value/);
-    assert.equal(readFileSync(log, "utf8"), "open\nclose\n");
+    const r = interrupt(config(log, ""), log, "apply", "-auto-approve");
+    assert.match(r.out, /create interrupted/);
+    assert.equal(readFileSync(log, "utf8"), "create\ncancelled\n");
+    kept(state());
   });
 });
 

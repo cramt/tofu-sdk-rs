@@ -142,7 +142,10 @@ fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields
         match (nesting, config) {
             (NestingMode::Set, Value::Set(items)) => {
                 let mut distinct: Vec<Value> = Vec::with_capacity(items.len());
-                for item in items.iter().map(|i| with_defaults(i, child)) {
+                for config in items {
+                    let mut item = with_defaults(config, child);
+                    // Sets inside the element, before comparing it with the others.
+                    plan_sets(&mut item, config, &Value::Null, child);
                     // A default can make two elements the same one (two unknowns are not).
                     // For a nested attribute core insists on config's element count.
                     if !is_block || item.first_unknown().is_some() || !distinct.contains(&item) {
@@ -162,10 +165,15 @@ fn plan_sets(proposed: &mut Value, config: &Value, prior: &Value, fields: Fields
     }
 }
 
-/// The path of a set-nested attribute holding the same fully known element twice.
-/// Core merges the two and then blames the provider for the missing one.
-pub fn duplicate_set_element(value: &Value, fields: Fields<'_>) -> Option<Vec<String>> {
-    let Value::Object(object) = value else {
+/// The path of a set-nested attribute whose `config` holds the same element twice once
+/// defaults are filled in. Core counts both, but merges them as soon as their computed
+/// values agree, and then blames the provider for the missing one.
+pub fn duplicate_set_element(config: &Value, fields: Fields<'_>) -> Option<Vec<String>> {
+    duplicate_in(&with_defaults(config, fields), fields)
+}
+
+fn duplicate_in(config: &Value, fields: Fields<'_>) -> Option<Vec<String>> {
+    let Value::Object(object) = config else {
         return None;
     };
     fields.children().find_map(|(name, _, child)| {
@@ -180,11 +188,7 @@ pub fn duplicate_set_element(value: &Value, fields: Fields<'_>) -> Option<Vec<St
             && is_attribute
             && (elements.iter().enumerate())
                 .any(|(i, e)| e.first_unknown().is_none() && elements[..i].contains(e));
-        let below = || {
-            elements
-                .iter()
-                .find_map(|e| duplicate_set_element(e, child))
-        };
+        let below = || elements.iter().find_map(|e| duplicate_in(e, child));
         let mut path = if repeated { Vec::new() } else { below()? };
         path.insert(0, name.to_string());
         Some(path)
@@ -568,6 +572,106 @@ mod tests {
             Value::Object(m) => m,
             _ => panic!("expected object"),
         }
+    }
+
+    /// `rule { port, proto = "tcp" by default, id computed }`, as a set block or as a
+    /// set-nested attribute, inside `outer`, a set block with a computed `id`.
+    fn nested_rules(as_block: bool) -> Block {
+        let id = AttributeSchema::new("id", Type::String, Disposition::Computed);
+        let rule = vec![
+            AttributeSchema::new("port", Type::String, Disposition::OPTIONAL),
+            AttributeSchema::new(
+                "proto",
+                Type::String,
+                Disposition::Default(Value::String("tcp".into())),
+            ),
+            id.clone(),
+        ];
+        let set_block = |name: &str, block| NestedBlock {
+            name: name.into(),
+            nesting: NestingMode::Set,
+            block,
+            min_items: 0,
+            max_items: 0,
+        };
+        let mut outer = Block {
+            attributes: vec![id],
+            nested_blocks: Vec::new(),
+        };
+        if as_block {
+            let rule = Block {
+                attributes: rule,
+                nested_blocks: Vec::new(),
+            };
+            outer.nested_blocks.push(set_block("rule", rule));
+        } else {
+            outer.attributes.push(AttributeSchema {
+                nested_type: Some(NestedType {
+                    attributes: rule,
+                    nesting: NestingMode::Set,
+                }),
+                ..AttributeSchema::new("rule", Type::Dynamic, Disposition::OPTIONAL)
+            });
+        }
+        Block {
+            attributes: Vec::new(),
+            nested_blocks: vec![set_block("outer", outer)],
+        }
+    }
+
+    fn rule(port: &str, proto: Value) -> Value {
+        obj(&[("port", Value::String(port.into())), ("proto", proto)])
+    }
+
+    #[test]
+    fn only_equal_elements_of_a_nested_attribute_are_duplicates() {
+        let config = |rules: Vec<Value>| {
+            let outer = obj(&[("rule", Value::Set(rules))]);
+            obj(&[("outer", Value::Set(vec![outer]))])
+        };
+        let tcp = || Value::String("tcp".into());
+        let twice = config(vec![rule("80", Value::Null), rule("80", tcp())]);
+        let found = |config: &Value, as_block| {
+            duplicate_set_element(config, nested_rules(as_block).fields())
+        };
+        assert_eq!(
+            found(&twice, false),
+            Some(vec!["outer".to_string(), "rule".to_string()])
+        );
+        assert_eq!(found(&twice, true), None, "blocks collapse instead");
+        let differ = config(vec![rule("80", Value::Null), rule("81", tcp())]);
+        assert_eq!(found(&differ, false), None);
+        // Two unknowns need not turn out the same.
+        let unknown = config(vec![rule("80", Value::Unknown), rule("80", Value::Unknown)]);
+        assert_eq!(found(&unknown, false), None);
+    }
+
+    #[test]
+    fn a_nested_set_is_carried_only_if_every_element_has_its_own_partner() {
+        let schema = Block {
+            attributes: vec![AttributeSchema {
+                nested_type: Some(NestedType {
+                    attributes: vec![
+                        AttributeSchema::new("a", Type::String, Disposition::OptionalComputed),
+                        AttributeSchema::new("b", Type::String, Disposition::OptionalComputed),
+                    ],
+                    nesting: NestingMode::Set,
+                }),
+                ..AttributeSchema::new("rule", Type::Dynamic, Disposition::OPTIONAL)
+            }],
+            nested_blocks: Vec::new(),
+        };
+        let s = |v: &str| Value::String(v.into());
+        let of = |rules: [Value; 2]| obj(&[("rule", Value::Set(rules.to_vec()))]);
+        let prior = of([
+            obj(&[("a", s("1")), ("b", s("1"))]),
+            obj(&[("a", s("2")), ("b", s("2"))]),
+        ]);
+        // Each fits something, but both only the first.
+        let contested = of([obj(&[("a", s("1"))]), obj(&[("b", s("1"))])]);
+        assert!(!carries(&prior, &contested, schema.fields()));
+        let apart = of([obj(&[("a", s("1"))]), obj(&[("b", s("2"))])]);
+        assert!(carries(&prior, &apart, schema.fields()));
     }
 
     #[test]

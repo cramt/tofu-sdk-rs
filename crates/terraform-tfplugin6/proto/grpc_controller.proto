@@ -1,0 +1,9 @@
+// How a go-plugin host tells a plugin to exit. The names are go-plugin's.
+syntax = "proto3";
+package plugin;
+
+message Empty {}
+
+service GRPCController {
+  rpc Shutdown(Empty) returns (Empty);
+}

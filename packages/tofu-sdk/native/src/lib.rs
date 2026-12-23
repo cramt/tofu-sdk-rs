@@ -14,7 +14,9 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunction;
@@ -28,19 +30,22 @@ use terraform_ir::{
     NestedBlock, NestedType, NestingMode, Parameter,
 };
 use terraform_runtime::{
-    async_trait, current_ctx, serve as serve_provider, Diag, Diagnostics, DynAction, DynConfigure,
-    DynDataSource, DynEphemeral, DynFunction, DynListItem, DynListResource, DynResource,
-    DynStateBackend, DynStateStore, DynValidateConfig, FunctionError, Path, PlanModifications,
-    Provider as RtProvider, Severity,
+    async_trait, current_ctx, serve as serve_provider, Ctx, Diag, Diagnostics, DynAction,
+    DynConfigure, DynDataSource, DynEphemeral, DynFunction, DynListItem, DynListResource,
+    DynResource, DynStateBackend, DynStateStore, DynValidateConfig, FunctionError, Path,
+    PlanModifications, Provider as RtProvider, Severity,
 };
 use terraform_value::{Type, Value};
 
 /// An async JS handler: takes a JSON string, returns a `Promise<string>`.
 ///
+/// Weak (the last parameter): a registered handler must not keep the process alive once
+/// `serve` is done, or the host has to kill it.
+///
 /// Note: napi's type-def generator can't see through this alias, so the
 /// `#[napi]` method signatures below spell the type out in full (which makes the
 /// generated `index.d.ts` correct); this alias is only for the Rust internals.
-type Handler = ThreadsafeFunction<String, Promise<String>>;
+type Handler = ThreadsafeFunction<String, Promise<String>, String, Status, true, true>;
 
 // --- marshalling ------------------------------------------------------------
 //
@@ -509,18 +514,73 @@ async fn call_with_draft(
     call_json(handler, json, op).await
 }
 
+/// The calls whose JS handler is still running, by the id it knows them by, with the
+/// type of the state it may checkpoint. What a handler records goes straight to the
+/// call's [`Ctx`] rather than along with its result, so that it counts even if the
+/// result never comes (a timeout).
+static CALLS: LazyLock<Mutex<Calls>> = LazyLock::new(Mutex::default);
+type Calls = HashMap<u32, (Ctx, Option<Type>)>;
+
+/// Tells JS that the call with this id was cancelled.
+static ON_CANCEL: OnceLock<Handler> = OnceLock::new();
+
+/// An entry in [`CALLS`], removed when the call is over.
+struct Call(u32);
+
+impl Call {
+    fn begin(ctx: Ctx, state_ty: Option<&Type>) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        calls().insert(id, (ctx, state_ty.cloned()));
+        Call(id)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        calls().remove(&self.0);
+    }
+}
+
+fn calls() -> MutexGuard<'static, Calls> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `ctx.checkpoint` of the call `id`. Ignored once the call is over.
+#[napi]
+pub fn checkpoint(id: u32, state_json: String) {
+    if let Some((ctx, Some(ty))) = calls().get_mut(&id) {
+        match json_to_value(&state_json, ty) {
+            Ok(state) => ctx.checkpoint_value(state),
+            Err(e) => ctx.warn("could not record partial state", e),
+        }
+    }
+}
+
+/// `ctx.setPrivate` of the call `id`. Ignored once the call is over.
+#[napi]
+pub fn set_private(id: u32, private: String) {
+    if let Some((ctx, _)) = calls().get_mut(&id) {
+        ctx.set_private(private.into_bytes());
+    }
+}
+
+/// Register the callback that aborts a call's `ctx.signal`.
+#[napi]
+pub fn on_cancel(
+    callback: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+) {
+    let _ = ON_CANCEL.set(callback);
+}
+
 /// Invoke a JS handler with the ambient handler [`Ctx`] threaded across the
 /// boundary. The handler receives
-/// `{ "ctx": { "private": <string|null>, "cancelled": <bool> }, "value": <value> }`
-/// and returns `{ "value": <result>, "ctx"?: { "private"?: <string>,
-/// "warnings"?: [ … ], "state"?: <checkpoint> } }`, or the same with `"error"` in
-/// place of `"value"` when it threw, so what it recorded before failing is kept.
-/// `state_ty` types the checkpoint of a resource's create/update. Incoming private state and cancellation come from the
-/// ambient `Ctx`; the handler's new private state and success-path warnings are
-/// written back to it (the service reads them after the dispatch). The call is
-/// raced against cancellation so `StopProvider` aborts the dispatch promptly,
-/// matching the Rust `Ctx::cancelled` semantics. `value_json` is the handler's
-/// payload, already serialized; the returned string is the extracted `value`.
+/// `{ "ctx": { "call": <id>, "private": <string|null>, "cancelled": <bool> },
+/// "value": <value> }` and returns `{ "value": <result>, "ctx"?: { "warnings"?: [ … ],
+/// "progress"?: [ … ] } }`, or the same with `"error"` in place of `"value"` when it
+/// threw. `state_ty` types the checkpoint of a resource's create/update. `value_json` is
+/// the handler's payload, already serialized; the returned string is the extracted
+/// `value`.
 async fn call_with_ctx(
     handler: &Handler,
     value_json: String,
@@ -536,28 +596,29 @@ async fn call_with_ctx(
             .map_err(|e| handler_err(op, e))?
     };
     let cancelled = ctx.is_cancelled();
+    let call = Call::begin(ctx.clone(), state_ty);
     let input = format!(
-        r#"{{"ctx":{{"private":{private_json},"cancelled":{cancelled}}},"value":{value_json}}}"#
+        r#"{{"ctx":{{"call":{},"private":{private_json},"cancelled":{cancelled}}},"value":{value_json}}}"#,
+        call.0
     );
 
-    // Race the JS call against cancellation so `StopProvider` aborts the dispatch
-    // promptly (the JS handler keeps running but its result is abandoned),
-    // matching the Rust `Ctx::cancelled` semantics.
     let cancel = ctx.cancellation();
-    let call = async {
+    let mut running = std::pin::pin!(async {
         let promise = handler
             .call_async(Ok(input))
             .await
             .map_err(|e| handler_err(op, e))?;
         promise.await.map_err(|e| handler_err(op, e))
-    };
-    let out = match cancel.run_until_cancelled(call).await {
+    });
+    // Cancellation is a request, as in Rust. The handler can't be stopped from here, and
+    // not waiting for it would lose track of whatever it still creates.
+    let out = match cancel.run_until_cancelled(&mut running).await {
         Some(res) => res?,
         None => {
-            return Err(vec![Diag::error(
-                format!("{op} cancelled"),
-                "the provider received StopProvider".to_string(),
-            )]);
+            if let Some(on_cancel) = ON_CANCEL.get() {
+                let _ = on_cancel.call_async(Ok(call.0.to_string())).await;
+            }
+            running.await?
         }
     };
 
@@ -571,20 +632,10 @@ async fn call_with_ctx(
         .ok_or_else(|| handler_err(op, "handler output must be a `{ value, ctx }` object"))?;
     let mut sink = current_ctx();
     if let Some(ctx_obj) = obj.get("ctx").and_then(|v| v.as_object()) {
-        if let Some(p) = ctx_obj.get("private").and_then(|v| v.as_string()) {
-            sink.set_private(p.as_str().as_bytes().to_vec());
-        }
         if let Some(ws) = ctx_obj.get("warnings").filter(|v| v.as_array().is_some()) {
             let ws_json = facet_json::to_string(ws).map_err(|e| handler_err(op, e))?;
             for diag in parse_diagnostics(&ws_json) {
                 sink.warning(diag);
-            }
-        }
-        if let (Some(state), Some(ty)) = (ctx_obj.get("state"), state_ty) {
-            let json = facet_json::to_string(state).map_err(|e| handler_err(op, e))?;
-            match json_to_value(&json, ty) {
-                Ok(state) => sink.checkpoint_value(state),
-                Err(e) => sink.warn("could not record partial state", e),
             }
         }
         // Action `invoke` progress messages stream back as `InvokeAction` events.
@@ -1327,8 +1378,8 @@ impl Provider {
     pub fn config(
         &mut self,
         schema_json: String,
-        configure: ThreadsafeFunction<String, Promise<String>>,
-        validate: ThreadsafeFunction<String, Promise<String>>,
+        configure: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let block = block_from_schema_json(&schema_json).map_err(napi_err)?;
         self.config = Some(ProviderConfigReg {
@@ -1348,7 +1399,7 @@ impl Provider {
         &mut self,
         name: String,
         signature_json: String,
-        call: ThreadsafeFunction<String, Promise<String>>,
+        call: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let signature = function_signature_from_json(name, &signature_json).map_err(napi_err)?;
         let return_ty = signature.return_type.clone();
@@ -1368,15 +1419,15 @@ impl Provider {
         type_name: String,
         version: i32,
         schema_json: String,
-        create: ThreadsafeFunction<String, Promise<String>>,
-        read: ThreadsafeFunction<String, Promise<String>>,
-        update: ThreadsafeFunction<String, Promise<String>>,
-        delete: ThreadsafeFunction<String, Promise<String>>,
-        import: ThreadsafeFunction<String, Promise<String>>,
-        upgrade: ThreadsafeFunction<String, Promise<String>>,
-        validate: ThreadsafeFunction<String, Promise<String>>,
-        modify_plan: ThreadsafeFunction<String, Promise<String>>,
-        move_state: ThreadsafeFunction<String, Promise<String>>,
+        create: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        read: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        update: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        delete: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        import: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        upgrade: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        modify_plan: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        move_state: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let block = block_from_schema_json(&schema_json).map_err(napi_err)?;
         let identity = identity_from_schema_json(&schema_json).map_err(napi_err)?;
@@ -1410,8 +1461,8 @@ impl Provider {
         &mut self,
         type_name: String,
         schema_json: String,
-        read: ThreadsafeFunction<String, Promise<String>>,
-        validate: ThreadsafeFunction<String, Promise<String>>,
+        read: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let block = block_from_schema_json(&schema_json).map_err(napi_err)?;
         let ty = block.cty_type();
@@ -1433,10 +1484,10 @@ impl Provider {
         &mut self,
         type_name: String,
         schema_json: String,
-        open: ThreadsafeFunction<String, Promise<String>>,
-        renew: ThreadsafeFunction<String, Promise<String>>,
-        close: ThreadsafeFunction<String, Promise<String>>,
-        validate: ThreadsafeFunction<String, Promise<String>>,
+        open: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        renew: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        close: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let block = block_from_schema_json(&schema_json).map_err(napi_err)?;
         let ty = block.cty_type();
@@ -1466,8 +1517,8 @@ impl Provider {
         type_name: String,
         config_json: String,
         object_json: String,
-        list: ThreadsafeFunction<String, Promise<String>>,
-        validate: ThreadsafeFunction<String, Promise<String>>,
+        list: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let config = block_from_schema_json(&config_json).map_err(napi_err)?;
         let object_block = block_from_schema_json(&object_json).map_err(napi_err)?;
@@ -1504,14 +1555,14 @@ impl Provider {
         &mut self,
         type_name: String,
         schema_json: String,
-        configure: ThreadsafeFunction<String, Promise<String>>,
-        validate: ThreadsafeFunction<String, Promise<String>>,
-        read: ThreadsafeFunction<String, Promise<String>>,
-        write: ThreadsafeFunction<String, Promise<String>>,
-        lock: ThreadsafeFunction<String, Promise<String>>,
-        unlock: ThreadsafeFunction<String, Promise<String>>,
-        states: ThreadsafeFunction<String, Promise<String>>,
-        delete: ThreadsafeFunction<String, Promise<String>>,
+        configure: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        read: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        write: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        lock: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        unlock: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        states: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        delete: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let block = block_from_schema_json(&schema_json).map_err(napi_err)?;
         self.state_stores.push(StateStoreReg {
@@ -1543,9 +1594,9 @@ impl Provider {
         &mut self,
         type_name: String,
         schema_json: String,
-        validate: ThreadsafeFunction<String, Promise<String>>,
-        plan: ThreadsafeFunction<String, Promise<String>>,
-        invoke: ThreadsafeFunction<String, Promise<String>>,
+        validate: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        plan: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
+        invoke: ThreadsafeFunction<String, Promise<String>, String, Status, true, true>,
     ) -> Result<()> {
         let block = block_from_schema_json(&schema_json).map_err(napi_err)?;
         self.actions.push(ActionReg {

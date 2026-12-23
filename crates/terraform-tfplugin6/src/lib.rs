@@ -13,6 +13,12 @@ pub mod tfplugin6 {
     include!(concat!(env!("OUT_DIR"), "/tfplugin6.rs"));
 }
 
+/// Generated types of go-plugin's own controller service.
+#[allow(clippy::all, clippy::pedantic, rustdoc::all, missing_docs)]
+pub mod go_plugin {
+    include!(concat!(env!("OUT_DIR"), "/plugin.rs"));
+}
+
 mod emit;
 
 pub use emit::{

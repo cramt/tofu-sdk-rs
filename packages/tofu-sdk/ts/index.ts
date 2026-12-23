@@ -132,6 +132,9 @@ interface RawProvider {
 
 interface RawBinding {
   Provider: new () => RawProvider;
+  checkpoint(call: number, stateJson: string): void;
+  setPrivate(call: number, value: string): void;
+  onCancel(callback: RawHandler): void;
 }
 
 // The native addon's generated loader (CommonJS). A *static* `require` keeps the
@@ -179,11 +182,12 @@ export interface HandlerCtx {
    * no-op outside an action invocation.
    */
   progress(message: string): void;
-  /** Whether `StopProvider` had been received when the handler started. */
+  /** Whether the user has asked for the operation to stop (Ctrl-C). */
   readonly cancelled: boolean;
   /**
-   * Aborts when the operation is cancelled — pass it to `fetch`/etc. to abort
-   * promptly. Pre-aborted if the provider was already stopping at handler entry.
+   * Aborts when the operation is cancelled: pass it to `fetch`/etc. to stop promptly.
+   * Terraform waits for the handler either way, so what it returns, throws or
+   * checkpoints still counts.
    */
   readonly signal: AbortSignal;
 }
@@ -191,17 +195,15 @@ export interface HandlerCtx {
 /** The context of a resource's `create`/`update`, which can record progress. */
 export interface ResourceCtx<M> extends HandlerCtx {
   /**
-   * Record the resource's real state so far. If the handler then throws, this is
-   * what Terraform remembers, instead of forgetting an object that exists:
+   * Record the resource's real state so far. If the handler then throws or runs
+   * into its timeout, this is what Terraform remembers, instead of forgetting an object
+   * that exists:
    *
    * ```ts
    * const { id } = await api.create(planned);
    * ctx.checkpoint({ ...planned, id });
    * await api.tag(id); // may throw without orphaning the object
    * ```
-   *
-   * Not recorded if the operation is cancelled or times out: the addon stops
-   * waiting for the handler at that point.
    */
   checkpoint(state: Partial<M>): void;
 }
@@ -560,38 +562,35 @@ function adapt<A, R>(fn: (arg: A) => Promise<R>, schema?: z.ZodType): RawHandler
   };
 }
 
-/** The ctx data the addon threads in (`{ private, cancelled }`). */
+/** The ctx data the addon threads in. */
 interface CtxIn {
+  /** Identifies this call to the addon while it is running. */
+  call: number;
   private?: string | null;
   cancelled?: boolean;
 }
 
 /** A live [`HandlerCtx`] plus a private accessor to drain its side effects. */
 interface DrainableCtx extends ResourceCtx<unknown> {
-  drain(): {
-    private?: string;
-    warnings: Diagnostic[];
-    progress: string[];
-    state?: unknown;
-  };
+  drain(): { warnings: Diagnostic[]; progress: string[] };
 }
 
+/** What aborts each running call's `ctx.signal`. */
+const running = new Map<number, AbortController>();
+
 /** Build a [`HandlerCtx`] from the addon's incoming ctx data, collecting the
- * handler's `setPrivate`/`warn` calls to thread back out. */
-function makeCtx(input?: CtxIn): DrainableCtx {
+ * handler's warnings and progress to thread back out. */
+function makeCtx(input: CtxIn, { signal }: AbortController): DrainableCtx {
   const warnings: Diagnostic[] = [];
   const progress: string[] = [];
-  let outPrivate: string | undefined;
-  let state: unknown;
-  const controller = new AbortController();
-  const cancelled = input?.cancelled === true;
-  if (cancelled) controller.abort();
   return {
-    private: input?.private ?? undefined,
-    cancelled,
-    signal: controller.signal,
+    private: input.private ?? undefined,
+    get cancelled() {
+      return signal.aborted;
+    },
+    signal,
     setPrivate(value) {
-      outPrivate = value;
+      native.setPrivate(input.call, value);
     },
     warn(summary, detail) {
       warnings.push({ severity: "warning", summary, detail });
@@ -603,13 +602,15 @@ function makeCtx(input?: CtxIn): DrainableCtx {
       progress.push(message);
     },
     checkpoint(value) {
-      state = value;
+      native.checkpoint(input.call, toWireJson(value ?? null));
     },
     drain() {
-      return { private: outPrivate, warnings, progress, state };
+      return { warnings, progress };
     },
   };
 }
+
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * Adapt a ctx-threaded handler to the raw form: parse the `{ value, ctx }`
@@ -624,14 +625,19 @@ function ctxAdapt<V, R>(
 ): RawHandler {
   return async (err, input) => {
     if (err) throw err;
-    const env = JSON.parse(input) as { value: unknown; ctx?: CtxIn };
+    const env = JSON.parse(input) as { value: unknown; ctx: CtxIn };
     const value = (reviveSchema ? reviveSets<V>(reviveSchema, env.value) : (env.value as V)) as V;
-    const ctx = makeCtx(env.ctx);
+    const controller = new AbortController();
+    if (env.ctx.cancelled) controller.abort();
+    running.set(env.ctx.call, controller);
+    const ctx = makeCtx(env.ctx, controller);
     let outcome: { value: unknown } | { error: string };
     try {
       outcome = { value: (await fn(value, ctx)) ?? null };
     } catch (e) {
-      outcome = { error: e instanceof Error ? e.message : String(e) };
+      outcome = { error: messageOf(e) };
+    } finally {
+      running.delete(env.ctx.call);
     }
     return JSON.stringify({ ...outcome, ctx: ctx.drain() }, setReplacer);
   };
@@ -865,10 +871,16 @@ export class Provider {
     this.raw.dataSource(
       typeName,
       schemaJson(def.schema, def),
-      ctxAdapt<z.infer<S>, z.infer<S>>(def.schema, (config, ctx) =>
-        def
-          .read(config, ctx)
-          .then((s) => validateOut(def.schema, s, `data source ${typeName} read`)),
+      ctxAdapt<z.infer<S>, z.infer<S>>(def.schema, async (config, ctx) =>
+        keepSpelling(
+          def.schema,
+          config,
+          validateOut(
+            def.schema,
+            await def.read(config, ctx),
+            `data source ${typeName} read`,
+          ),
+        ),
       ),
       validateAdapter(def.validate, def.schema),
     );
@@ -945,15 +957,23 @@ export class Provider {
       const opened = await def.open(config);
       try {
         return {
-          result: validateOut(def.schema, opened.result, `ephemeral ${typeName} open`, {
-            writeOnly: def.writeOnly,
-          }),
+          result: keepSpelling(
+            def.schema,
+            config,
+            validateOut(def.schema, opened.result, `ephemeral ${typeName} open`, {
+              writeOnly: def.writeOnly,
+            }),
+          ),
           private: opened.private,
           renewAt: opened.renewAt,
         };
       } catch (e) {
         // Terraform only closes what it saw open.
-        if (def.close && opened.private !== undefined) await def.close(opened.private);
+        if (def.close && opened.private !== undefined) {
+          await def.close(opened.private).catch((c: unknown) => {
+            throw new Error(`${messageOf(e)}\nclosing it failed as well: ${messageOf(c)}`);
+          });
+        }
         throw e;
       }
     }, def.schema);
@@ -1106,9 +1126,18 @@ export class Provider {
 
   /**
    * Serve the provider over the Terraform plugin protocol. Resolves only when
-   * the host shuts the provider down (SIGTERM), so `await` it to stay running.
+   * the host shuts the provider down, so `await` it to stay running.
    */
   serve(): Promise<void> {
-    return this.raw.serve();
+    native.onCancel(async (_err, call) => {
+      running.get(Number(call))?.abort();
+      return "null";
+    });
+    // The addon handles both. But it chains to the handlers it finds, and Node's own
+    // re-raise the signal, which would go on forever; these replace them.
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => {});
+    // Nothing else keeps the process alive, so that it can exit when this is over.
+    const alive = setInterval(() => {}, 1 << 30);
+    return this.raw.serve().finally(() => clearInterval(alive));
   }
 }

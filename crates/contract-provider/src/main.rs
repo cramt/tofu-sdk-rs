@@ -2,17 +2,19 @@
 //! the runtime and Terraform core that a unit test can only assume. Each once
 //! failed against a real engine.
 
-use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use facet::Facet;
 use terraform_provider::terraform;
 use terraform_runtime::{
-    async_trait, serve, Computed, Ctx, Diag, Draft, Ephemeral, EphemeralError,
-    EphemeralFromResource, Provider, Resource, ResourceCtx, ResourceError, TfValue, Timeouts,
+    async_trait, serve, Computed, Ctx, DataSource, DataSourceError, Diag, Draft, Ephemeral,
+    EphemeralError, EphemeralFromResource, Provider, Resource, ResourceCtx, ResourceError,
+    StateBackend, StateStore, StateStoreError, TfValue, Timeouts,
 };
 
 /// A resource whose create and update run the same closure-like body.
@@ -325,6 +327,7 @@ impl Resource for TempResource {
     ) -> Result<Temp, ResourceError> {
         Self::log(&m, "create");
         m.id = "t-1".to_string().into();
+        ctx.set_private(b"etag-1".to_vec());
         ctx.checkpoint(&m);
         match m.mode.as_str() {
             "error" => return Err("create failed".into()),
@@ -340,7 +343,10 @@ impl Resource for TempResource {
         Ok(m)
     }
 
-    async fn delete(&self, _ctx: &mut Ctx, m: Temp) -> Result<(), ResourceError> {
+    async fn delete(&self, ctx: &mut Ctx, m: Temp) -> Result<(), ResourceError> {
+        if ctx.private() != b"etag-1" {
+            return Err("private state was lost".into());
+        }
         Self::log(&m, &format!("delete {}", m.id.get()?));
         Ok(())
     }
@@ -441,6 +447,12 @@ struct HostRule {
     id: Computed<String>,
 }
 
+impl Rules {
+    fn map_rules(&mut self, f: impl Fn(HostRule) -> HostRule) {
+        self.rule = std::mem::take(&mut self.rule).into_iter().map(f).collect();
+    }
+}
+
 struct RulesResource;
 
 #[async_trait]
@@ -453,14 +465,21 @@ impl Resource for RulesResource {
         mut m: Rules,
     ) -> Result<Rules, ResourceError> {
         m.id = "rules-1".to_string().into();
-        m.rule = std::mem::take(&mut m.rule)
-            .into_iter()
-            .map(|mut r| {
-                r.id = format!("id-{}-{}", r.cidr, r.proto).into();
-                r
-            })
-            .collect();
+        m.map_rules(|r| HostRule {
+            id: format!("id-{}-{}", r.cidr, r.proto).into(),
+            ..r
+        });
         Ok(m)
+    }
+
+    async fn read(&self, _ctx: &mut Ctx, mut m: Rules) -> Result<Option<Rules>, ResourceError> {
+        if m.name == "forgets" {
+            m.map_rules(|r| HostRule {
+                id: Computed::Unknown,
+                ..r
+            });
+        }
+        Ok(Some(m))
     }
 
     async fn update(
@@ -479,7 +498,67 @@ impl Resource for RulesResource {
     }
 }
 
-/// A hand-written lease with a quotient input; `mode = "forget"` leaves `token` unset.
+/// A set block inside a set block, whose elements a default can make equal.
+#[derive(Facet)]
+#[facet(terraform::resource("contract_nested"))]
+struct Nested {
+    name: String,
+    #[facet(terraform::block)]
+    outer: HashSet<Outer>,
+}
+
+#[derive(Facet, PartialEq, Eq, Hash)]
+struct Outer {
+    id: Computed<String>,
+    #[facet(terraform::block)]
+    inner: BTreeSet<Inner>,
+}
+
+#[derive(Facet, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Inner {
+    port: String,
+    #[facet(terraform::default("tcp"))]
+    proto: String,
+}
+resource!(NestedResource, Nested, |m| {
+    m.outer = std::mem::take(&mut m.outer)
+        .into_iter()
+        .map(|o| Outer {
+            id: "o".to_string().into(),
+            ..o
+        })
+        .collect();
+});
+
+/// Creates an object, then waits until it is told to stop.
+#[derive(Facet)]
+#[facet(terraform::resource("contract_slow"))]
+struct Slow {
+    log: String,
+    id: Computed<String>,
+}
+
+struct SlowResource;
+
+#[async_trait]
+impl Resource for SlowResource {
+    type Model = Slow;
+
+    async fn create(
+        &self,
+        ctx: &mut ResourceCtx<Slow>,
+        mut m: Slow,
+    ) -> Result<Slow, ResourceError> {
+        m.id = "slow-1".to_string().into();
+        ctx.checkpoint(&m);
+        append(&m.log, "create");
+        ctx.cancelled().await;
+        append(&m.log, "cancelled");
+        Err("create interrupted".into())
+    }
+}
+
+/// A hand-written lease with a quotient input; `mode` says how it goes wrong.
 #[derive(Facet)]
 #[facet(terraform::ephemeral("contract_lease"))]
 struct Lease {
@@ -510,14 +589,150 @@ impl Ephemeral for LeaseEphemeral {
         match config.mode.as_str() {
             "forget" => {}
             "error" => return Err("open failed".into()),
+            "error twice" => {
+                ctx.warn("the lease is flaky", "");
+                ctx.set_private(format!("{}|bad", config.log).into_bytes());
+                return Err("open failed".into());
+            }
+            "hang" => {
+                ctx.cancelled().await;
+                return Err("open interrupted".into());
+            }
+            "renew" => {
+                ctx.renew_after(Duration::from_secs(1));
+                config.token = "t".to_string().into();
+            }
             _ => config.token = "t".to_string().into(),
         }
         Ok(config)
     }
 
-    async fn close(&self, ctx: &mut Ctx) -> Result<(), EphemeralError> {
-        append(&String::from_utf8_lossy(ctx.private()), "close");
+    async fn renew(&self, ctx: &mut Ctx) -> Result<(), EphemeralError> {
+        append(&String::from_utf8_lossy(ctx.private()), "renew");
+        ctx.renew_after(Duration::from_secs(1));
         Ok(())
+    }
+
+    async fn close(&self, ctx: &mut Ctx) -> Result<(), EphemeralError> {
+        let handle = String::from_utf8_lossy(ctx.private()).into_owned();
+        append(handle.trim_end_matches("|bad"), "close");
+        match handle.ends_with("|bad") {
+            true => Err("close failed".into()),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Looks a host up, answering with the canonical spelling.
+#[derive(Facet)]
+#[facet(terraform::data_source("contract_host"))]
+struct HostInfo {
+    host: Host,
+    ip: Computed<String>,
+}
+
+#[derive(Facet)]
+struct HostQuery {
+    host: Host,
+}
+
+struct HostDataSource;
+
+#[async_trait]
+impl DataSource for HostDataSource {
+    type Query = HostQuery;
+    type Model = HostInfo;
+
+    async fn read(&self, _ctx: &mut Ctx, query: HostQuery) -> Result<HostInfo, DataSourceError> {
+        Ok(HostInfo {
+            host: query.host,
+            ip: "10.0.0.1".to_string().into(),
+        })
+    }
+}
+
+/// State kept as files in `dir`, one per workspace, locked by a file next to it.
+struct FileStore;
+
+#[derive(Facet)]
+struct FileStoreConfig {
+    dir: String,
+}
+
+struct FileBackend(PathBuf);
+
+fn failed(e: std::io::Error) -> StateStoreError {
+    StateStoreError::new(e.to_string())
+}
+
+#[async_trait]
+impl StateStore for FileStore {
+    type Config = FileStoreConfig;
+    type Backend = FileBackend;
+
+    async fn configure(&self, config: FileStoreConfig) -> Result<FileBackend, StateStoreError> {
+        fs::create_dir_all(&config.dir).map_err(failed)?;
+        Ok(FileBackend(config.dir.into()))
+    }
+}
+
+impl FileBackend {
+    fn state(&self, id: &str) -> PathBuf {
+        self.0.join(format!("{id}.tfstate"))
+    }
+
+    fn lock_file(&self, id: &str) -> PathBuf {
+        self.0.join(format!("{id}.lock"))
+    }
+}
+
+#[async_trait]
+impl StateBackend for FileBackend {
+    async fn read_state(&self, id: String) -> Result<Vec<u8>, StateStoreError> {
+        match fs::read(self.state(&id)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            read => read.map_err(failed),
+        }
+    }
+
+    async fn write_state(&self, id: String, data: Vec<u8>) -> Result<(), StateStoreError> {
+        fs::write(self.state(&id), data).map_err(failed)
+    }
+
+    async fn lock(&self, id: String, operation: String) -> Result<String, StateStoreError> {
+        let path = self.lock_file(&id);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|_| StateStoreError::new("state is already locked"))?;
+        let lock_id = format!("lock-{}", std::process::id());
+        write!(file, "{lock_id}").map_err(failed)?;
+        append(
+            &self.0.join("log").to_string_lossy(),
+            &format!("lock {operation}"),
+        );
+        Ok(lock_id)
+    }
+
+    async fn unlock(&self, id: String, lock_id: String) -> Result<(), StateStoreError> {
+        if fs::read_to_string(self.lock_file(&id)).map_err(failed)? != lock_id {
+            return Err("someone else holds the lock".into());
+        }
+        append(&self.0.join("log").to_string_lossy(), "unlock");
+        fs::remove_file(self.lock_file(&id)).map_err(failed)
+    }
+
+    async fn states(&self) -> Result<Vec<String>, StateStoreError> {
+        let files = fs::read_dir(&self.0).map_err(failed)?;
+        Ok(files
+            .filter_map(|f| f.ok()?.file_name().into_string().ok())
+            .filter_map(|f| Some(f.strip_suffix(".tfstate")?.to_string()))
+            .collect())
+    }
+
+    async fn delete_state(&self, id: String) -> Result<(), StateStoreError> {
+        fs::remove_file(self.state(&id)).map_err(failed)
     }
 }
 
@@ -535,9 +750,13 @@ async fn main() {
         .resource(EvolvedResource)
         .resource(RulesResource)
         .resource(AmbiguousResource)
+        .resource(NestedResource)
+        .resource(SlowResource)
         .resource(SecretResource)
         .ephemeral(EphemeralFromResource(TempResource))
         .ephemeral(LeaseEphemeral)
+        .data_source(HostDataSource)
+        .state_store("contract_file", FileStore)
         .build()
         .expect("provider definition is valid");
     serve(provider).await.expect("serve");

@@ -149,10 +149,12 @@ which surfaces schemas OpenTofu 1.12 drops.
 Resource and data-source handlers receive a **`ctx`** (final argument) — the TS
 analog of Rust's `&mut Ctx`: `ctx.warn(...)` for success-path warnings,
 `ctx.private` / `ctx.setPrivate(...)` for per-resource private state, and
-`ctx.cancelled` / `ctx.signal` for cancellation. Ignore it if unused.
+`ctx.cancelled` / `ctx.signal` for cancellation. On Ctrl-C the signal aborts, but
+Terraform still waits for the handler, so pass it to anything slow (`fetch`, polling).
+Ignore `ctx` if unused.
 
 In `create`/`update`, call **`ctx.checkpoint(state)`** as soon as the remote object
-exists. If a later step throws, Terraform then tracks the object (tainted, so replaced
+exists. If a later step throws or times out, Terraform then tracks the object (tainted, so replaced
 on the next apply) instead of forgetting it. A result that fails its own schema is kept
 the same way.
 
